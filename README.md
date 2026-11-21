@@ -168,6 +168,19 @@ forever. The local DB is only a buffer — Kairos keeps the durable history.
 | `SHARED_TOL_SEC` | no | `60` | how close two sessions must be to count as one console session |
 | `ALLY_MIN_NEW_APP_MIN` | no | `5` | minutes a newly seen app must reach before it is reported for review |
 
+### Correcting history
+
+`--backfill <spec> [--dry-run]` recomputes stored days under the current rules
+and re-pushes them, so a day recorded before a fix stops being wrong in Kairos.
+`<spec>` is `YYYY-MM-DD`, a range `YYYY-MM-DD:YYYY-MM-DD`, or `N` for the last N
+days ending yesterday. It only reaches as far back as SQLite still holds
+(`RETAIN_DAYS`); older days are reported as skipped. Totals and games are sent;
+live status (balance, gamerscore, Game Pass) is not backdated.
+
+```
+docker exec game-collector python3 game_collector.py --backfill 2026-11-12:2026-11-14 --dry-run
+```
+
 The collector also compares each child's credited **ally** time against their own
 Family Safety screen-time figure on every push. Ally time exceeding device time
 means a background app is being counted as a game; a warning naming the biggest

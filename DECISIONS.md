@@ -191,6 +191,31 @@ Minecraft Java is only app-open time via `ally`, below).
   requires two consoles, the same game and coincident start AND stop; the
   duplicate case is far commoner.
 
+## Backfill: correcting history, not rewriting it
+
+- **Why it exists.** Kairos owns durable history; the local SQLite file is a
+  14-day buffer. A day recorded before a fix keeps its wrong total in Postgres
+  forever — one child showed 1095 minutes (18.25 h) for a single day, credited
+  almost entirely to a background shell app that is now denied.
+- **Decision: replay, never rewrite.** `--backfill <day|range|N>` recomputes
+  stored days under the CURRENT rules and re-pushes them. The sessions in SQLite
+  are left exactly as recorded: every number is derived at read time, so a
+  corrected rule is enough and there is nothing to migrate.
+- **A denied app is filtered at READ time too.** The denylist stops an app being
+  recorded, but rows written before it was denied are already in the DB, so
+  `compute_daily` drops ally rows whose title is denied. Without this, backfill
+  could not correct the days that created the need for it. Only `ally` rows are
+  filtered — a console title is never removed by an app denylist.
+- **Status is never backdated.** Balance, gamerscore and Game Pass are live
+  values with no historical record, so a replayed day carries totals and games
+  only. Writing today's balance onto an old day would be inventing data.
+- **`--dry-run` prints what each day would become and pushes nothing.** The push
+  is the same idempotent upsert-replace as the live loop, so a replayed day
+  overwrites that day's breakdown wholesale.
+- **Limited to the retention window.** Days older than `RETAIN_DAYS` have no
+  stored sessions left; backfill reports them as skipped rather than pushing a
+  zero, which would erase real history with a number it cannot justify.
+
 ## PC/Windows presence is unreliable (irreducible)
 
 - **Observation.** On Windows the `now_playing` title frequently drops to `None`

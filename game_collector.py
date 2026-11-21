@@ -50,11 +50,20 @@ Env:
                                        gap — it cannot be located in time.
   DB_PATH (./game_playtime.db), TZ_NAME (America/Chicago), ONLY (comma names)
 
+Modes:
+  --summary                            today's resolved totals + the ally review list
+  --backfill <spec> [--dry-run]        recompute stored days under the CURRENT rules
+                                       and re-push them, correcting history recorded
+                                       before a fix. <spec> is YYYY-MM-DD, a range
+                                       YYYY-MM-DD:YYYY-MM-DD, or N (the last N days,
+                                       ending yesterday). Limited to what SQLite
+                                       still holds (RETAIN_DAYS).
+
 Usage: run live | --summary | --selftest
 """
 from __future__ import annotations
 import asyncio, json, os, re, signal, sqlite3, sys, urllib.parse, urllib.request
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 try:
     from zoneinfo import ZoneInfo
 except Exception:
@@ -65,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.3.0"
+COLLECTOR_VERSION = "5.4.0"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -461,14 +470,19 @@ def _drop_shared_console_duplicates(games, share_hosts, tz):
 
 
 def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
-                  share_hosts=None):
-    """Resolved per-person totals + game breakdown for *today* (local).
+                  share_hosts=None, day=None, not_games=None):
+    """Resolved per-person totals + game breakdown for one local day.
+
+    `day` (a `date`) targets an earlier day held in SQLite; the default is today.
+    Everything is derived from the stored sessions under the CURRENT rules, so a
+    day recomputed later picks up fixes made since it was recorded — which is
+    what `--backfill` relies on.
 
     `extra_online`/`extra_games` carry in-progress sessions the collector holds in
     memory but hasn't written yet, so a kid who is still playing shows their
     current time instead of 0. Those rows are never in the DB, so no double count.
     """
-    today = datetime.now(tz).date().isoformat()
+    today = (day or datetime.now(tz).date()).isoformat()
 
     def today_iso(iso):
         return parse_ts(iso).astimezone(tz).date().isoformat() == today
@@ -484,7 +498,10 @@ def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
         if source == "xbox" and today_dt(s_dt):
             online[friend] = online.get(friend, 0.0) + _mins(s_dt, e_dt)
     games = {}
+    deny = not_games or set()
     for friend, source, game, s, e, m, plat in store.game_rows():
+        if source == "ally" and is_not_game(game, deny):
+            continue        # recorded before this app was denied: drop it at read time
         if today_iso(s):
             games.setdefault(friend, []).append((source, game, plat, parse_ts(s), parse_ts(e)))
     for friend, source, game, s_dt, e_dt, plat in (extra_games or []):
@@ -864,11 +881,7 @@ class Client:
 
     # ---- ally (PC app usage via a Family Safety applications sensor) ----
     def _is_not_game(self, key):
-        """Denylist match: exact, or a prefix so versioned names still match
-        (e.g. a utility that appends a version to its display name)."""
-        if key in self.not_games:
-            return True
-        return any(key.startswith(n) for n in self.not_games if len(n) >= 6)
+        return is_not_game(key, self.not_games)
 
     def _on_apps(self, friend, applications, ts):
         """Turn per-app cumulative daily counters into ally sessions.
@@ -995,7 +1008,7 @@ class Client:
                        + [(f, "steam", g, s, e, None) for (f, g, s, e, plat) in self.steam.live_games(now)]
                        + [(f, "ally", g, s, e, plat) for (f, g, s, e, plat) in self.ally.live_games(now)])
         days = compute_daily(self.store, self.tz, set(self.steam_ids), extra_online, extra_games,
-                             self.share_hosts)
+                             self.share_hosts, not_games=self.not_games)
         self._check_ally_ceiling(days, now)
         for friend in self.status:                       # include status even with no play today
             days.setdefault(friend, {"friend": friend, "date": today, "minutes": 0, "games": []})
@@ -1046,9 +1059,9 @@ def _print_app_review(store):
         print(f"    {app:<34} {mins:>6.0f}m  (first seen {first[:10]})")
 
 
-def print_summary(store, tz, steam_friends, share_hosts=None):
+def print_summary(store, tz, steam_friends, share_hosts=None, not_games=None):
     today = datetime.now(tz).date().isoformat()
-    days = compute_daily(store, tz, steam_friends, share_hosts=share_hosts)
+    days = compute_daily(store, tz, steam_friends, share_hosts=share_hosts, not_games=not_games)
     if not days:
         print(f"No sessions recorded today ({today}).")
         _print_app_review(store)          # still worth seeing on a quiet morning
@@ -1091,7 +1104,7 @@ windows clock, windows feature experience pack, windows media player,
 windows notepad, windows security, windows sound recorder, windows terminal,
 word, excel, google chrome, firefox, brave, bravesoftware update,
 braveupdate.exe, prism launcher, prism launcher installer, steam,
-steam client webhelper, xbox, the curseforge electron app, curseforge,
+steam client webhelper, xbox, xbox app, the curseforge electron app, curseforge,
 ea, ea app, epic games launcher, epicgameslauncher, gog galaxy, battle.net,
 ubisoft connect, rockstar games launcher, riot client, itch,
 discord, spotify, zoom, slack, vlc, notepad++, 7-zip
@@ -1105,6 +1118,14 @@ def _split_list(raw):
 def _parse_not_games(raw):
     """Built-in non-game set, extended by NOT_GAME_APPS."""
     return set(_split_list(_DEFAULT_NOT_GAMES)) | set(_split_list(raw))
+
+
+def is_not_game(key, not_games):
+    """Denylist match: exact, or a prefix so a versioned display name still hits."""
+    key = (key or "").lower()
+    if key in not_games:
+        return True
+    return any(key.startswith(n) for n in not_games if len(n) >= 6)
 
 
 def _parse_game_apps(raw):
@@ -1407,7 +1428,96 @@ def selftest():
     g = _drop_shared_console_duplicates(al, {"P1"}, timezone.utc)
     assert len(g["P1"]) == 1 and len(g["P2"]) == 1, g
 
+    # --- backfill: a day recorded before a fix recomputes under current rules --
+    st2 = Store(":memory:")
+    B = lambda d, h, m: datetime(2026, 11, d, h, m, tzinfo=timezone.utc)
+    st2.add_game("P1", "ally", "Xbox App", B(12, 8, 0), B(12, 23, 0), 900.0, "ally")
+    st2.add_game("P1", "ally", "RealGame", B(12, 18, 0), B(12, 20, 0), 120.0, "ally")
+    deny = _parse_not_games("")
+    old = compute_daily(st2, timezone.utc, set(), day=date(2026, 11, 12))
+    assert old["P1"]["minutes"] == 900, old            # as recorded, before the fix
+    new = compute_daily(st2, timezone.utc, set(), day=date(2026, 11, 12), not_games=deny)
+    assert new["P1"]["minutes"] == 120, new            # shell dropped at read time
+    assert [g["game"] for g in new["P1"]["games"]] == ["RealGame"], new
+    # a denied title never silently removes CONSOLE play, only ally rows
+    st2.add_game("P2", "xbox", "Xbox App", B(12, 9, 0), B(12, 10, 0), 60.0, "Xbox Series X|S")
+    keep = compute_daily(st2, timezone.utc, set(), day=date(2026, 11, 12), not_games=deny)
+    assert keep["P2"]["minutes"] == 60, keep
+    # an untouched day computes the same with or without the denylist
+    st2.add_game("P1", "xbox", "RealGame", B(13, 9, 0), B(13, 10, 0), 60.0, "Xbox Series X|S")
+    assert (compute_daily(st2, timezone.utc, set(), day=date(2026, 11, 13))["P1"]["minutes"]
+            == compute_daily(st2, timezone.utc, set(), day=date(2026, 11, 13),
+                             not_games=deny)["P1"]["minutes"] == 60)
+
     print("selftest OK \u2713")
+
+
+def backfill(store, tz, steam_friends, share_hosts, kairos_url, ingest_token, spec, dry_run,
+             not_games=None):
+    """Recompute earlier days from stored sessions and re-push them to Kairos.
+
+    Days recorded before a fix keep their old, wrong totals in Kairos's durable
+    history: the local SQLite buffer ages out, Postgres does not. Because every
+    number is derived at read time, replaying a stored day under the current
+    rules corrects it without touching the sessions themselves.
+
+    The push is the same idempotent upsert-replace the live loop uses, so a
+    replayed day overwrites that day's games wholesale. Status (balance,
+    gamerscore, Game Pass) is NOT sent: those are live values with no historical
+    record, and guessing today's balance onto an old day would be inventing data.
+    """
+    try:
+        if ":" in spec:
+            a, b = spec.split(":", 1)
+            start, end = date.fromisoformat(a.strip()), date.fromisoformat(b.strip())
+        elif spec.isdigit():
+            end = datetime.now(tz).date() - timedelta(days=1)
+            start = end - timedelta(days=int(spec) - 1)
+        else:
+            start = end = date.fromisoformat(spec.strip())
+    except ValueError:
+        sys.exit("--backfill wants YYYY-MM-DD, YYYY-MM-DD:YYYY-MM-DD, or a number of days.")
+    if start > end:
+        start, end = end, start
+
+    print(f"backfill {start} .. {end}" + ("   [dry run]" if dry_run else ""), flush=True)
+    sent = skipped = 0
+    day = start
+    while day <= end:
+        days = compute_daily(store, tz, steam_friends, share_hosts=share_hosts, day=day,
+                             not_games=not_games)
+        for friend in days:                       # status is live-only; never backdated
+            days[friend].pop("status", None)
+            srcs = days[friend].pop("sources", [])
+            if srcs:
+                days[friend]["platforms"] = srcs
+        if not days:
+            print(f"  {day}  no stored sessions — skipped (nothing to correct)", flush=True)
+            skipped += 1
+        else:
+            line = ", ".join(f"{f} {days[f]['minutes']}m" for f in sorted(days))
+            print(f"  {day}  {line}", flush=True)
+            if not dry_run:
+                try:
+                    _post_payload(kairos_url, ingest_token, {"days": list(days.values())})
+                    sent += 1
+                except Exception as e:
+                    print(f"  {day}  PUSH FAILED: {e}", flush=True)
+        day += timedelta(days=1)
+    if dry_run:
+        print("dry run — nothing was pushed. Re-run without --dry-run to apply.", flush=True)
+    else:
+        print(f"pushed {sent} day(s), skipped {skipped}.", flush=True)
+
+
+def _post_payload(kairos_url, ingest_token, payload):
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(
+        kairos_url.rstrip("/") + "/api/v1/game-time/ingest", data=data, method="POST",
+        headers={"Content-Type": "application/json", "X-Ingest-Token": ingest_token,
+                 "User-Agent": "kairos-game-collector"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return json.loads(r.read().decode())
 
 
 def main():
@@ -1418,7 +1528,20 @@ def main():
     steam_ids = _parse_steam_ids(os.getenv("STEAM_IDS", ""))
     if "--summary" in sys.argv:
         return print_summary(store, tz, set(steam_ids),
-                             set(x.strip() for x in os.getenv("GAMEPASS_HOSTS", "").split(",") if x.strip()))
+                             set(x.strip() for x in os.getenv("GAMEPASS_HOSTS", "").split(",") if x.strip()),
+                             _parse_not_games(os.getenv("NOT_GAME_APPS", "")))
+    if "--backfill" in sys.argv:
+        i = sys.argv.index("--backfill")
+        if i + 1 >= len(sys.argv):
+            sys.exit("--backfill needs a date, a range, or a number of days.")
+        kairos_url, ingest_token = os.getenv("KAIROS_URL"), os.getenv("GAMETIME_INGEST_TOKEN")
+        dry = "--dry-run" in sys.argv
+        if not dry and not (kairos_url and ingest_token):
+            sys.exit("Set KAIROS_URL and GAMETIME_INGEST_TOKEN to push, or pass --dry-run.")
+        return backfill(store, tz, set(steam_ids),
+                        set(x.strip() for x in os.getenv("GAMEPASS_HOSTS", "").split(",") if x.strip()),
+                        kairos_url, ingest_token, sys.argv[i + 1], dry,
+                        _parse_not_games(os.getenv("NOT_GAME_APPS", "")))
     ha_url, ha_token = os.getenv("HA_URL"), os.getenv("HA_TOKEN")
     steam_key = os.getenv("STEAM_API_KEY")
     kairos_url, ingest_token = os.getenv("KAIROS_URL"), os.getenv("GAMETIME_INGEST_TOKEN")
