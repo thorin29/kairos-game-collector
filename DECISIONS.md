@@ -291,6 +291,27 @@ Minecraft Java is only app-open time via `ally`, below).
   - **Not fixable here: an expired Xbox sign-in.** That needs a person to
     re-link the account in HA. The integration goes `unavailable`, which already
     closes sessions; the collector can't re-authenticate it.
+- **Report health to Kairos (5.7.0).** The watchdog can reload a frozen
+  integration but can't sign it back in, and on 20 Dec nobody knew for a day.
+  Each push now carries the state of HA, the Xbox integration and Steam with
+  the time each problem began; Kairos (0.880.0) decides when to notify. The
+  collector itself going quiet is caught by Kairos from the missing pushes.
+- **Reviewed after 20 Dec: keep Home Assistant as the Xbox source.** Checked
+  the alternatives:
+  - *Talking to Xbox Live directly* (the same `xbox-webapi` library HA uses,
+    with the collector's own Microsoft sign-in) gets exactly the same presence
+    data, adds a second sign-in to keep alive with the same expiry risk, and
+    loses HA's UI for re-linking. It would remove HA as a middle step, which is
+    where the freeze happened, but the watchdog now catches that and Kairos now
+    says so.
+  - *Family Safety* reports no console time for this household (above), so it
+    can't stand in.
+  - *Xbox lifetime "time played" per game* could backfill gaps by daily
+    difference, but needs that separate Microsoft sign-in too. Worth it only if
+    freezes keep happening.
+  The loss from a freeze is now bounded: time while frozen is lost, never
+  invented, and the owner is told within minutes (or within the hour when every
+  account was last seen hours earlier).
 
 ## Steam & the merge
 

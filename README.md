@@ -235,6 +235,24 @@ playing shows current time rather than 0; those rows are never written to SQLite
 so there's no double-count. Kairos resolves each person by gamertag → steamId →
 name; a friend with no matching Kairos person comes back as `unmatched`.
 
+**Health (5.7.0).** Every push also carries a top-level `collector` object, so
+Kairos (0.880.0+) can notify the owner when something upstream needs fixing:
+
+```json
+"collector": {
+  "version": "5.7.0", "startedAt": "2026-12-21T17:00:00+00:00",
+  "ha":    { "state": "ok" },
+  "xbox":  { "state": "frozen", "since": "2026-12-20T19:06:41+00:00" },
+  "steam": { "state": "failing", "since": "…", "error": "timed out" }
+}
+```
+
+`ha` is `down` while the websocket can't connect; `xbox` is `frozen` (the
+watchdog's finding) or `down` (every account `unavailable`: usually an expired
+sign-in in HA); `steam` is `failing` while polls error. `off` means not set up.
+The collector only reports; Kairos decides how long a problem lasts before
+anyone is told. If pushes stop, Kairos notices the silence.
+
 ---
 
 ## Usage

@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.6.0"
+COLLECTOR_VERSION = "5.7.0"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -589,6 +589,14 @@ class Client:
         self.st: dict[str, str] = {}                     # Xbox status sensor -> friend
         self.st_seen: dict[str, tuple] = {}              # entity -> (last_changed, text)
         self.stalled: datetime | None = None             # last sign of life while frozen
+        # 5.7.0: health sent with every push, so Kairos can tell the owner when
+        # something upstream needs fixing (see Client._health).
+        self.started_at = datetime.now(timezone.utc)
+        self.ha_down_since: datetime | None = self.started_at   # until the first snapshot
+        self.on_raw: dict[str, str] = {}                 # Xbox online entity -> raw HA state
+        self.xbox_down_since: datetime | None = None
+        self.steam_fail_since: datetime | None = None
+        self.steam_error: str | None = None
         self._last_reload: datetime | None = None
         self.ha_token, self.store, self.tz, self.only = ha_token, store, tz, only
         self.steam_key, self.steam_ids = steam_key, steam_ids
@@ -707,6 +715,8 @@ class Client:
                 # invented time.
                 now_s = datetime.now(timezone.utc)
                 self.xbox.suspend(now_s); self.ally.suspend(now_s)
+                if self.ha_down_since is None:
+                    self.ha_down_since = now_s
                 print(f"[!] HA disconnected: {e} — retry in {backoff}s", flush=True)
                 try:
                     await asyncio.wait_for(self._stop.wait(), timeout=backoff)
@@ -785,6 +795,46 @@ class Client:
                     print(f"  [reconcile] {friend}: HA now_playing is {st.get('state')!r} since {ts.isoformat()} "
                           f"— clearing at that time", flush=True)
                     self.xbox.set_now_playing(friend, None, ts)
+
+    def _track_xbox_down(self, ts):
+        """All Xbox accounts "unavailable" = the integration itself is down
+        (an expired sign-in, or HA unloaded it), not just everyone offline."""
+        down = bool(self.on_raw) and all(v.lower() == "unavailable" for v in self.on_raw.values())
+        if not down:
+            self.xbox_down_since = None
+        elif self.xbox_down_since is None:
+            self.xbox_down_since = ts
+
+    def _health(self) -> dict:
+        """What Kairos needs to tell the owner something is broken (5.7.0).
+
+        Each part is "ok", "off" (not set up) or a problem with the time it
+        started; Kairos decides how long a problem must last before it
+        notifies, so the collector only reports.
+        """
+        iso = lambda t: t.isoformat() if t else None
+        if not self.ws_url:
+            ha = {"state": "off"}
+        elif self.ha_down_since is not None:
+            ha = {"state": "down", "since": iso(self.ha_down_since)}
+        else:
+            ha = {"state": "ok"}
+        if not self.on:
+            xbox = {"state": "off"}
+        elif self.stalled is not None:
+            xbox = {"state": "frozen", "since": iso(self.stalled)}
+        elif self.xbox_down_since is not None:
+            xbox = {"state": "down", "since": iso(self.xbox_down_since)}
+        else:
+            xbox = {"state": "ok"}
+        if not (self.steam_ids and self.steam_key):
+            steam = {"state": "off"}
+        elif self.steam_fail_since is not None:
+            steam = {"state": "failing", "since": iso(self.steam_fail_since), "error": self.steam_error}
+        else:
+            steam = {"state": "ok"}
+        return {"version": COLLECTOR_VERSION, "startedAt": iso(self.started_at),
+                "ha": ha, "xbox": xbox, "steam": steam}
 
     async def _watchdog_loop(self):
         """Catch a frozen Xbox integration (5.6.0).
@@ -928,6 +978,9 @@ class Client:
             self.xbox.set_last_online(friend, parse_ts(states.get(eid, {}).get("state")))
         self.st_seen = {eid: (parse_ts(states[eid].get("last_changed")), states[eid].get("state"))
                         for eid in self.st if eid in states}
+        self.on_raw = {eid: str(states.get(eid, {}).get("state")) for eid in self.on}
+        self._track_xbox_down(now)
+        self.ha_down_since = None
         for eid, friend in self.ig.items():
             self.xbox.ig[friend] = _tri(states.get(eid, {}).get("state"))
         for eid, friend in self.np.items():
@@ -977,6 +1030,8 @@ class Client:
                           f"{self.stalled.astimezone(self.tz):%H:%M:%S})", flush=True)
                     self.stalled = None
             elif eid in self.on:
+                self.on_raw[eid] = str(new)
+                self._track_xbox_down(ts)
                 self.xbox.set_online(self.on[eid], str(new).lower() == "on", ts)
             elif eid in self.ig:
                 self.xbox.set_in_game(self.ig[eid], _tri(new), ts)
@@ -1130,8 +1185,12 @@ class Client:
                 for friend in self.steam_ids:
                     if friend not in seen:
                         self.steam.set_online(friend, False, now)
+                self.steam_fail_since = self.steam_error = None
             except Exception as e:
                 print(f"[!] Steam poll failed: {e}", flush=True)
+                if self.steam_fail_since is None:
+                    self.steam_fail_since = datetime.now(timezone.utc)
+                self.steam_error = str(e)[:200]
             await asyncio.sleep(STEAM_POLL)
 
     # ---- Kairos push ----
@@ -1174,7 +1233,7 @@ class Client:
                 days[friend]["platforms"] = srcs
             if friend in self.status:
                 days[friend]["status"] = self.status[friend]
-        return {"days": list(days.values())}
+        return {"days": list(days.values()), "collector": self._health()}
 
     def _post(self, payload: dict, timeout: int = 20) -> dict:
         data = json.dumps(payload).encode()
@@ -1644,6 +1703,27 @@ def selftest():
     eng6.suspend(T(19, 6, 41))
     eng6.flush_all(T(23, 0))
     assert wg == [("Fortnite", 51), ("Peak", 0)], wg
+
+    # --- 5.7.0: health report -----------------------------------------------
+    cl = Client("http://ha.local:8123", "t", Store(":memory:"), timezone.utc, None,
+                "k", {"S": "1"}, None, None)
+    cl.on = {"binary_sensor.a": "A", "binary_sensor.b": "B"}
+    h = cl._health()
+    assert h["ha"]["state"] == "down" and h["xbox"]["state"] == "ok" and h["steam"]["state"] == "ok", h
+    cl.ha_down_since = None
+    cl.on_raw = {"binary_sensor.a": "unavailable", "binary_sensor.b": "off"}
+    cl._track_xbox_down(T(21, 54, 50))
+    assert cl._health()["xbox"] == {"state": "ok"}                  # one account offline isn't down
+    cl.on_raw["binary_sensor.b"] = "unavailable"
+    cl._track_xbox_down(T(21, 54, 50))
+    cl._track_xbox_down(T(22, 0))                                  # keeps the first time
+    assert cl._health()["xbox"] == {"state": "down", "since": T(21, 54, 50).isoformat()}
+    cl.stalled = T(19, 6, 41)
+    assert cl._health()["xbox"]["state"] == "frozen"
+    cl.steam_fail_since, cl.steam_error = T(20, 0), "timed out"
+    assert cl._health()["steam"]["state"] == "failing"
+    off = Client(None, None, Store(":memory:"), timezone.utc, None, None, {}, None, None)._health()
+    assert (off["ha"], off["xbox"], off["steam"]) == ({"state": "off"},) * 3, off
 
     print("selftest OK \u2713")
 
