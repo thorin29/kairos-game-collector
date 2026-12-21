@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.4.0"
+COLLECTOR_VERSION = "5.5.0"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -99,6 +99,10 @@ ALLY_MIN_NEW_APP = float(os.environ.get("ALLY_MIN_NEW_APP_MIN", "5"))
 # on two different consoles start and stop independently and will not.
 SHARED_TOL = float(os.environ.get("SHARED_TOL_SEC", "60"))
 FLUSH_INTERVAL = 20
+# 5.5.0: every this often, Home Assistant's current Xbox states are read again
+# and anything the collector still holds open that HA no longer shows is
+# closed at the moment HA changed it (see Client._reconcile_loop).
+RECONCILE_INTERVAL = 300
 STEAM_POLL = 60
 PUSH_INTERVAL = 300   # push rollups+status to Kairos every 5 min
 DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "game_playtime.db")
@@ -544,6 +548,7 @@ class Client:
                  ingest_token, game_apps=None, not_games=None, share_hosts=None):
         self.ws_url = (ha_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
                        + "/api/websocket") if ha_url else None
+        self.ha_url = ha_url.rstrip("/") if ha_url else None
         self.ha_token, self.store, self.tz, self.only = ha_token, store, tz, only
         self.steam_key, self.steam_ids = steam_key, steam_ids
         self.kairos_url = kairos_url.rstrip("/") if kairos_url else None
@@ -610,6 +615,8 @@ class Client:
                 pass  # signal handlers aren't available on every platform
         bg = [asyncio.create_task(self._flush_loop()),
               asyncio.create_task(self._prune_loop())]
+        if self.ha_url and self.ha_token:
+            bg.append(asyncio.create_task(self._reconcile_loop()))
         if self.steam_key and self.steam_ids:
             bg.append(asyncio.create_task(self._steam_loop()))
             print(f"[+] Steam enabled for: {sorted(self.steam_ids)} (Steam-primary)", flush=True)
@@ -697,6 +704,51 @@ class Client:
             await asyncio.sleep(FLUSH_INTERVAL)
             now = datetime.now(timezone.utc)
             self.xbox.flush(now); self.steam.flush(now); self.ally.flush(now)
+
+    async def _reconcile_loop(self):
+        """Close what Home Assistant no longer shows (5.5.0).
+
+        The collector learns of changes only from HA's state_changed events. A
+        child's Xbox online sensor went to "unknown" and no event reached the
+        collector, so it kept a Fortnite session open from 12:17 PM and pushed
+        9 h 24 m for the day. Every RECONCILE_INTERVAL the current states are
+        read over HA's REST API; an account the collector holds as online whose
+        online sensor isn't "on", or whose now_playing is unset, is updated as if
+        the event had arrived, timed at HA's last_changed so no time is added
+        after HA changed. Reads run in a thread; the engine is only touched here
+        on the event loop.
+        """
+        while True:
+            await asyncio.sleep(RECONCILE_INTERVAL)
+            try:
+                states = await asyncio.to_thread(self._ha_states)
+            except Exception as e:
+                print(f"[!] reconcile: couldn't read HA states: {e}", flush=True)
+                continue
+            for eid, friend in self.on.items():
+                st = states.get(eid)
+                if st is None or self.xbox.online.get(friend) is not True:
+                    continue
+                if str(st.get("state", "")).lower() != "on":
+                    ts = parse_ts(st.get("last_changed"))
+                    print(f"  [reconcile] {friend}: HA online is {st.get('state')!r} since {ts.isoformat()} "
+                          f"but no event arrived — closing at that time", flush=True)
+                    self.xbox.set_online(friend, False, ts)
+            for eid, friend in self.np.items():
+                st = states.get(eid)
+                if st is None or self.xbox.np.get(friend) is None:
+                    continue
+                if _norm(st.get("state")) is None:
+                    ts = parse_ts(st.get("last_changed"))
+                    print(f"  [reconcile] {friend}: HA now_playing is {st.get('state')!r} since {ts.isoformat()} "
+                          f"— clearing at that time", flush=True)
+                    self.xbox.set_now_playing(friend, None, ts)
+
+    def _ha_states(self) -> dict:
+        req = urllib.request.Request(f"{self.ha_url}/api/states",
+                                     headers={"Authorization": f"Bearer {self.ha_token}"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return {s["entity_id"]: s for s in json.loads(r.read().decode())}
 
     async def _prune_loop(self):
         try:
@@ -1448,6 +1500,24 @@ def selftest():
     assert (compute_daily(st2, timezone.utc, set(), day=date(2026, 11, 13))["P1"]["minutes"]
             == compute_daily(st2, timezone.utc, set(), day=date(2026, 11, 13),
                              not_games=deny)["P1"]["minutes"] == 60)
+
+    # --- 5.5.0: a missed "online off" closed later at HA's change time -------
+    # The reconcile loop calls set_online(False, last_changed) long after the
+    # fact; the session must end at last_changed, not when it was noticed.
+    rg = []
+    eng5 = Engine(lambda *_: None,
+                  lambda f, ga, s, e, m, plat=None: rg.append(round(m)),
+                  use_last_online=False, game_gap=XBOX_GAME_GAP)
+    R = lambda h, mi: datetime(2026, 12, 20, h, mi, tzinfo=timezone.utc)
+    eng5.set_online("M", True, R(18, 17))
+    eng5.set_in_game("M", True, R(18, 17))
+    eng5.set_now_playing("M", "Fortnite", R(18, 17), "Xbox One")
+    # HA went "unknown" at 18:56 with no event; noticed at 03:45 the next day.
+    live = [round(_mins(st, en)) for (_f, _t, st, en, _m) in eng5.live_games(R(23, 59))]
+    assert live == [342], live                         # what was wrongly being pushed
+    eng5.set_online("M", False, R(18, 56))
+    eng5.flush_all(R(23, 59))
+    assert rg == [39], rg                              # 18:17 → 18:56, nothing after
 
     print("selftest OK \u2713")
 

@@ -116,6 +116,11 @@ device. There is no per-friend "last platform" global.
   reconnect that re-lands the same game within the window bridges across the
   outage. A longer outage lets the pending expire at the disconnect with no
   invented time. (`flush_all()` is reserved for a deliberate exit.)
+- **Reconcile with HA every 5 minutes.** HA's current states are read over REST
+  (`/api/states`). An Xbox account the collector still holds online whose online
+  sensor isn't `on`, or whose now_playing is unset, is closed at HA's
+  `last_changed` time, so a missed event can't leave a session running. Logged as
+  `[reconcile] …`. The next push replaces the day's total, which fixes Kairos.
 - **Graceful shutdown.** On `SIGTERM` (Docker stop/restart/update) or `SIGINT`:
   flush every open/pending session **to SQLite first** — finalized at the
   shutdown time, *not* via the reconnect bridge — then make **one best-effort

@@ -252,6 +252,18 @@ Minecraft Java is only app-open time via `ally`, below).
   periodic checkpointing was considered and deliberately not added.
 - **Bounded timeouts** (push 5s, Steam 8s, shutdown push 5s / 7s outer guard). No
   20s HTTP timeout is exercised anywhere in the running system.
+- **Reconcile against HA every 5 minutes (5.5.0).** Events alone aren't enough:
+  in Dec 2026 a child's Xbox online sensor went to `unknown` at 18:56 UTC, no
+  `state_changed` reached the collector (nothing was logged for that account
+  afterwards, and the socket never dropped, so no reconnect snapshot ran), and the
+  open Fortnite session ran on — Kairos showed 9 h 24 m. Now the collector reads
+  `/api/states` every `RECONCILE_INTERVAL` and, for an account it holds online whose
+  sensor isn't `on` (or whose now_playing is unset), applies the change **at HA's
+  `last_changed`**, so the late catch adds no time. It only ever closes, never
+  opens: a missed "on" is left to the next real event, since inventing a start
+  time would be guessing. Rejected: reconnecting the socket on a timer (drops and
+  bridges sessions for nothing) and ending sessions at the moment of discovery
+  (would keep the phantom hours).
 
 ## Steam & the merge
 
