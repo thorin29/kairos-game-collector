@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.5.0"
+COLLECTOR_VERSION = "5.6.0"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -103,6 +103,15 @@ FLUSH_INTERVAL = 20
 # and anything the collector still holds open that HA no longer shows is
 # closed at the moment HA changed it (see Client._reconcile_loop).
 RECONCILE_INTERVAL = 300
+# 5.6.0: the Xbox integration can freeze — its sensors keep their last values
+# but stop refreshing, so a game looks like it is still running. Each account's
+# status sensor ("Last seen 12m ago: Home") rewords itself on a schedule while
+# the integration is alive; these are how late each wording may be before the
+# integration is declared frozen (see stale_since and Client._watchdog_loop).
+STATUS_LATE = {"m": timedelta(minutes=3), "h": timedelta(minutes=65),
+               "d": timedelta(hours=24, minutes=10)}
+WATCHDOG_INTERVAL = 60
+RELOAD_RETRY = timedelta(minutes=30)
 STEAM_POLL = 60
 PUSH_INTERVAL = 300   # push rollups+status to Kairos every 5 min
 DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "game_playtime.db")
@@ -116,6 +125,33 @@ def parse_ts(s):
     except ValueError:
         return datetime.now(timezone.utc)
     return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+_LAST_SEEN = re.compile(r"^Last seen (\d+)(m|h|d) ago")
+
+
+def status_deadline(text, changed):
+    """When an Xbox status wording must have changed by, or None if it needn't.
+
+    "Last seen 12m ago" ticks every minute, "Last seen 6h ago" every hour,
+    "Last seen 3d ago" every day. "Online", "Home", a game title or "Offline"
+    can legitimately sit unchanged for hours, so they set no deadline.
+    """
+    m = _LAST_SEEN.match(str(text or ""))
+    return changed + STATUS_LATE[m.group(2)] if m else None
+
+
+def stale_since(seen, now):
+    """If the Xbox integration has frozen, the last moment it was alive; else None.
+
+    `seen` maps each status entity to (last_changed, text). The integration
+    refreshes every account together, so ONE wording that is overdue means the
+    whole integration has stopped. Its last sign of life is the latest change
+    across all accounts — nothing it reports after that can be trusted.
+    """
+    if any((d := status_deadline(t, c)) is not None and now > d for c, t in seen.values()):
+        return max(c for c, _ in seen.values())
+    return None
 
 
 def _mins(a, b):
@@ -305,10 +341,11 @@ class Engine:
         # game is confirmed again within the reconnect window the coalescer rejoins
         # the pieces; if the outage outlasts the window the normal flush loop expires
         # them. Unlike flush_all (a deliberate exit), this preserves the bridge.
-        for friend in list(self.oc.open):
-            self.oc.stop(friend, now)
-        for friend in list(self.gc.open):
-            self.gc.stop(friend, now)
+        # `now` may be in the past (5.6.0: a frozen integration's last sign of
+        # life); a session that opened after it ends where it began, never before.
+        for c in (self.oc, self.gc):
+            for friend in list(c.open):
+                c.stop(friend, max(now, c.open[friend][1]))
 
     def live_online(self, now):
         """In-progress online sessions not yet written: open ones end at `now`,
@@ -549,6 +586,10 @@ class Client:
         self.ws_url = (ha_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
                        + "/api/websocket") if ha_url else None
         self.ha_url = ha_url.rstrip("/") if ha_url else None
+        self.st: dict[str, str] = {}                     # Xbox status sensor -> friend
+        self.st_seen: dict[str, tuple] = {}              # entity -> (last_changed, text)
+        self.stalled: datetime | None = None             # last sign of life while frozen
+        self._last_reload: datetime | None = None
         self.ha_token, self.store, self.tz, self.only = ha_token, store, tz, only
         self.steam_key, self.steam_ids = steam_key, steam_ids
         self.kairos_url = kairos_url.rstrip("/") if kairos_url else None
@@ -617,6 +658,7 @@ class Client:
               asyncio.create_task(self._prune_loop())]
         if self.ha_url and self.ha_token:
             bg.append(asyncio.create_task(self._reconcile_loop()))
+            bg.append(asyncio.create_task(self._watchdog_loop()))
         if self.steam_key and self.steam_ids:
             bg.append(asyncio.create_task(self._steam_loop()))
             print(f"[+] Steam enabled for: {sorted(self.steam_ids)} (Steam-primary)", flush=True)
@@ -744,6 +786,54 @@ class Client:
                           f"— clearing at that time", flush=True)
                     self.xbox.set_now_playing(friend, None, ts)
 
+    async def _watchdog_loop(self):
+        """Catch a frozen Xbox integration (5.6.0).
+
+        On 20 Dec 2026 HA's Xbox integration stopped refreshing at 1:06 PM and
+        stayed frozen until 9:54 PM: every sensor kept its last value, so one
+        child "stayed" in Fortnite for nine hours and later play by others was
+        never seen. The sensors' last_reported does not move while values are
+        unchanged, so it can't tell alive from frozen; the status wording can
+        (see stale_since). When frozen: open Xbox sessions end at the last sign
+        of life (suspend, so the reconnect bridge still applies if the same
+        game is confirmed promptly), and the integration is reloaded — the
+        reload sends every sensor through unavailable and back, so real play
+        that is still going reopens from fresh data. Retried every
+        RELOAD_RETRY while it stays frozen.
+        """
+        while True:
+            await asyncio.sleep(WATCHDOG_INTERVAL)
+            now = datetime.now(timezone.utc)
+            if self.stalled is None:
+                since = stale_since(self.st_seen, now)
+                if since is None:
+                    continue
+                self.stalled = since
+                print(f"[!] Xbox integration in HA has frozen — no refresh since "
+                      f"{since.astimezone(self.tz):%H:%M:%S}. Ending open Xbox sessions there "
+                      f"and reloading it.", flush=True)
+                self.xbox.suspend(since)
+            if self._last_reload is not None and now - self._last_reload < RELOAD_RETRY:
+                continue
+            self._last_reload = now
+            try:
+                await asyncio.to_thread(self._reload_xbox)
+                print("[+] asked HA to reload the Xbox integration", flush=True)
+            except Exception as e:
+                print(f"[!] couldn't reload the Xbox integration ({e}); reload it in HA → "
+                      f"Settings → Devices & services → Xbox. Will retry.", flush=True)
+
+    def _reload_xbox(self):
+        eid = next(iter(self.st), None) or next(iter(self.on), None)
+        if not eid:
+            raise RuntimeError("no Xbox entity known")
+        req = urllib.request.Request(
+            f"{self.ha_url}/api/services/homeassistant/reload_config_entry",
+            data=json.dumps({"entity_id": eid}).encode(), method="POST",
+            headers={"Authorization": f"Bearer {self.ha_token}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            r.read()
+
     def _ha_states(self) -> dict:
         req = urllib.request.Request(f"{self.ha_url}/api/states",
                                      headers={"Authorization": f"Bearer {self.ha_token}"})
@@ -775,7 +865,7 @@ class Client:
         ents = await self._cmd(ws, {"type": "config/entity_registry/list"})
         devs = await self._cmd(ws, {"type": "config/device_registry/list"})
         dev_name = {d["id"]: (d.get("name_by_user") or d.get("name") or d["id"]) for d in devs}
-        for d in (self.on, self.ig, self.np, self.lo, self.gs, self.gp, self.bal):
+        for d in (self.on, self.ig, self.np, self.lo, self.gs, self.gp, self.bal, self.st):
             d.clear()
         for e in ents:
             eid = e["entity_id"]; tk = e.get("translation_key")
@@ -793,6 +883,8 @@ class Client:
                     self.np[eid] = friend
                 elif tk == "last_online" and eid.startswith("sensor."):
                     self.lo[eid] = friend
+                elif eid.startswith("sensor.") and (tk == "status" or eid.endswith("_status")):
+                    self.st[eid] = friend
                 elif tk == "gamer_score" and eid.startswith("sensor."):
                     self.gs[eid] = friend
         friends = sorted(set(self.on.values()) | set(self.np.values()))
@@ -834,6 +926,8 @@ class Client:
         now = datetime.now(timezone.utc)
         for eid, friend in self.lo.items():
             self.xbox.set_last_online(friend, parse_ts(states.get(eid, {}).get("state")))
+        self.st_seen = {eid: (parse_ts(states[eid].get("last_changed")), states[eid].get("state"))
+                        for eid in self.st if eid in states}
         for eid, friend in self.ig.items():
             self.xbox.ig[friend] = _tri(states.get(eid, {}).get("state"))
         for eid, friend in self.np.items():
@@ -876,7 +970,13 @@ class Client:
             d = m["event"]["data"]; eid = d.get("entity_id")
             ts = parse_ts(m["event"].get("time_fired"))
             new = (d.get("new_state") or {}).get("state")
-            if eid in self.on:
+            if eid in self.st:
+                self.st_seen[eid] = (ts, new)
+                if self.stalled is not None and str(new).lower() not in UNSET:
+                    print(f"[+] Xbox integration is updating again (frozen since "
+                          f"{self.stalled.astimezone(self.tz):%H:%M:%S})", flush=True)
+                    self.stalled = None
+            elif eid in self.on:
                 self.xbox.set_online(self.on[eid], str(new).lower() == "on", ts)
             elif eid in self.ig:
                 self.xbox.set_in_game(self.ig[eid], _tri(new), ts)
@@ -1518,6 +1618,32 @@ def selftest():
     eng5.set_online("M", False, R(18, 56))
     eng5.flush_all(R(23, 59))
     assert rg == [39], rg                              # 18:17 → 18:56, nothing after
+
+    # --- 5.6.0: frozen-integration watchdog ---------------------------------
+    T = lambda h, mi, se=0: datetime(2026, 12, 20, h, mi, se, tzinfo=timezone.utc)
+    # The real 20 Dec statuses at the moment the integration froze (19:06:41 UTC).
+    seen = {"a": (T(19, 6, 41), "Last seen 40m ago: Minecraft"),
+            "b": (T(19, 6, 11), "Last seen 26m ago: Home"),
+            "c": (T(18, 56, 31), "Fortnite"),
+            "d": (T(19, 1, 36), "Online")}
+    assert stale_since(seen, T(19, 9, 0)) is None          # still within the minute tick
+    assert stale_since(seen, T(19, 10, 0)) == T(19, 6, 41)  # overdue → frozen since last change
+    hourly = {"x": (T(15, 0), "Last seen 9h ago: Home"), "y": (T(14, 0), "Online")}
+    assert stale_since(hourly, T(16, 4)) is None
+    assert stale_since(hourly, T(16, 6)) == T(15, 0)
+    quiet = {"y": (T(10, 0), "Online"), "z": (T(9, 0), "PUBG: BATTLEGROUNDS"),
+             "w": (T(8, 0), "Last seen 1mo ago: Home")}
+    assert stale_since(quiet, T(23, 0)) is None             # nothing that must tick
+    # Ending sessions at the frozen moment: Fortnite 18:17:15 → 19:06:41, nothing after.
+    wg = []
+    eng6 = Engine(lambda *_: None, lambda f, ga, s, e, m, plat=None: wg.append((ga, round(m))),
+                  use_last_online=False, game_gap=XBOX_GAME_GAP)
+    eng6.set_online("M", True, T(18, 17, 15)); eng6.set_in_game("M", True, T(18, 17, 15))
+    eng6.set_now_playing("M", "Fortnite", T(18, 17, 15), "Xbox One")
+    eng6.set_now_playing("M", "Peak", T(19, 8, 0), "Xbox One")   # opened after the freeze point
+    eng6.suspend(T(19, 6, 41))
+    eng6.flush_all(T(23, 0))
+    assert wg == [("Fortnite", 51), ("Peak", 0)], wg
 
     print("selftest OK \u2713")
 

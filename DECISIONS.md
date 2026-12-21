@@ -252,18 +252,45 @@ Minecraft Java is only app-open time via `ally`, below).
   periodic checkpointing was considered and deliberately not added.
 - **Bounded timeouts** (push 5s, Steam 8s, shutdown push 5s / 7s outer guard). No
   20s HTTP timeout is exercised anywhere in the running system.
-- **Reconcile against HA every 5 minutes (5.5.0).** Events alone aren't enough:
-  in Dec 2026 a child's Xbox online sensor went to `unknown` at 18:56 UTC, no
-  `state_changed` reached the collector (nothing was logged for that account
-  afterwards, and the socket never dropped, so no reconnect snapshot ran), and the
-  open Fortnite session ran on — Kairos showed 9 h 24 m. Now the collector reads
-  `/api/states` every `RECONCILE_INTERVAL` and, for an account it holds online whose
-  sensor isn't `on` (or whose now_playing is unset), applies the change **at HA's
-  `last_changed`**, so the late catch adds no time. It only ever closes, never
+- **Reconcile against HA every 5 minutes (5.5.0).** Added on the theory that a
+  `state_changed` event had been missed. HA's history later showed that wasn't
+  what happened (see the next bullet), but the guard is cheap and stays: the
+  collector reads `/api/states` every `RECONCILE_INTERVAL` and, for an account it
+  holds online whose sensor isn't `on` (or whose now_playing is unset), applies the
+  change **at HA's `last_changed`**, so a late catch adds no time. It only ever closes, never
   opens: a missed "on" is left to the next real event, since inventing a start
   time would be guessing. Rejected: reconnecting the socket on a timer (drops and
   bridges sessions for nothing) and ending sessions at the moment of discovery
   (would keep the phantom hours).
+- **Watch for a frozen Xbox integration (5.6.0).** On 20 Dec 2026 HA's Xbox
+  integration stopped refreshing at 13:06 local and stayed frozen until 21:54,
+  when its sign-in expired and every entity went `unavailable`. While frozen,
+  every sensor kept its last value: one child "stayed" in Fortnite all afternoon
+  (9 h 24 m credited) and two children's later play was never seen at all. HA
+  itself had no events to send, so nothing in the collector's event handling
+  could have caught it.
+  - **Signal: the status sensor's wording.** "Last seen 12m ago: Home" rewords
+    every minute, "Last seen 6h ago" every hour, "Last seen 3d ago" every day,
+    while the integration is alive (confirmed against that day's history: steady
+    ticks on every offline account until 13:06:41, then nothing). One overdue
+    wording means the whole integration has stopped, because it refreshes all
+    accounts together. "Online", "Home", "Offline" and game titles set no
+    deadline. Worst case detection is about an hour, when every account was last
+    seen hours ago; usually it's minutes.
+  - **Rejected: `last_reported`.** Checked live after a reload: it does not move
+    while a value is unchanged, so a healthy integration and a frozen one look
+    the same.
+  - **On freeze:** open Xbox sessions end at the last sign of life (the latest
+    status change across all accounts), via `suspend()`, so a prompt recovery on
+    the same game still bridges. Then the collector asks HA to reload the
+    integration (`homeassistant.reload_config_entry`, needs an admin token, which
+    the collector's token already is because it reads the entity registry),
+    retried every 30 minutes while still frozen. A reload sends every sensor
+    through `unavailable` and back, so play that is really still going reopens
+    from fresh data. Time while frozen is lost, never invented.
+  - **Not fixable here: an expired Xbox sign-in.** That needs a person to
+    re-link the account in HA. The integration goes `unavailable`, which already
+    closes sessions; the collector can't re-authenticate it.
 
 ## Steam & the merge
 

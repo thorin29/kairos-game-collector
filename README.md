@@ -121,6 +121,13 @@ device. There is no per-friend "last platform" global.
   sensor isn't `on`, or whose now_playing is unset, is closed at HA's
   `last_changed` time, so a missed event can't leave a session running. Logged as
   `[reconcile] …`. The next push replaces the day's total, which fixes Kairos.
+- **Frozen-integration watchdog.** HA's Xbox integration can stop refreshing
+  while keeping its last values. Each account's status wording ("Last seen 12m
+  ago") must change on schedule while it's alive; when one is overdue, open Xbox
+  sessions end at the integration's last sign of life and the collector asks HA
+  to reload it (retried every 30 min). Logged as `[!] Xbox integration in HA has
+  frozen …` and `[+] Xbox integration is updating again …`. An expired Xbox
+  sign-in still has to be re-linked in HA by hand.
 - **Graceful shutdown.** On `SIGTERM` (Docker stop/restart/update) or `SIGINT`:
   flush every open/pending session **to SQLite first** — finalized at the
   shutdown time, *not* via the reconnect bridge — then make **one best-effort
