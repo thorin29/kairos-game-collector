@@ -364,6 +364,15 @@ Minecraft Java is only app-open time via `ally`, below).
   hairpin out through Cloudflare. Auth is the `X-Ingest-Token` header (not
   Authelia), so going direct is fine.
 
+- **Sessions travel with the totals (5.9.0).** Each day also carries its
+  sessions with start and end, taken from the precedence merge's winning
+  stretches (`resolve_precedence(…, segments)`), so they add up to the total
+  exactly: no Game Pass copy, nothing outside the day, Ally cut at screen time
+  (`capped`), the in-progress one marked `live`. Stretches of one game and
+  source a minute or less apart join. Sending raw stored sessions instead was
+  rejected: they overlap, include the passenger copies and the idle Ally tail,
+  and would contradict the totals beside them.
+
 ## Storage
 
 - **`DB_PATH` defaults next to the script**, not `./`. The stock `python` image

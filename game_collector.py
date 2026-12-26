@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.8.2"
+COLLECTOR_VERSION = "5.9.0"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -98,6 +98,8 @@ ALLY_MIN_NEW_APP = float(os.environ.get("ALLY_MIN_NEW_APP_MIN", "5"))
 # their sessions match to the second. Two children genuinely playing the same game
 # on two different consoles start and stop independently and will not.
 SHARED_TOL = float(os.environ.get("SHARED_TOL_SEC", "60"))
+# 5.9.0: credited stretches of one game this close together are one session.
+SEGMENT_JOIN = 60
 FLUSH_INTERVAL = 20
 # 5.5.0: every this often, Home Assistant's current Xbox states are read again
 # and anything the collector still holds open that HA no longer shows is
@@ -461,7 +463,12 @@ class Store:
 _PRIO = {"steam": 2, "xbox": 1, "ally": 0}
 
 
-def resolve_precedence(intervals):
+def resolve_precedence(intervals, segments=None):
+    """Totals from overlapping sessions: each moment goes to the highest-priority
+    session covering it. `segments` (a list, 5.9.0) collects those winning
+    stretches as (start, end, game, source, platform), merged where one runs
+    straight into the next for the same game and source: the day's sessions as
+    credited, for start and end times."""
     pts = sorted(set([i[0] for i in intervals] + [i[1] for i in intervals]))
     per_game, per_source, per_game_plat, total = {}, {}, {}, 0.0
     for a, b in zip(pts, pts[1:]):
@@ -479,6 +486,13 @@ def resolve_precedence(intervals):
             per_source[src] = per_source.get(src, 0.0) + mins
         per_game_plat[g] = win[5] if len(win) > 5 else None   # platform of the winner
         total += mins
+        if segments is not None:
+            plat = win[5] if len(win) > 5 else None
+            last = segments[-1] if segments else None
+            if last and last[2] == g and last[3] == src and (a - last[1]).total_seconds() <= SEGMENT_JOIN:
+                segments[-1] = (last[0], b, g, src, last[4] or plat)
+            else:
+                segments.append((a, b, g, src, plat))
     return total, per_game, per_source, per_game_plat
 
 
@@ -541,7 +555,7 @@ def _drop_shared_console_duplicates(games, share_hosts, tz):
     return games
 
 
-def _cap_ally(games, device):
+def _cap_ally(games, device, cuts=None):
     """Ally time can't pass the device's own screen time (5.8.0).
 
     Ally minutes are per-app counters, which keep ticking while a game is merely
@@ -577,6 +591,8 @@ def _cap_ally(games, device):
                 end = a + timedelta(seconds=left)
                 if end > s_dt:
                     kept.append((source, game, plat, s_dt, end))
+                    if cuts is not None:
+                        cuts.add((friend, end))     # 5.9.0: shown as "cut at screen time"
                 left = 0
             covered_to = e_dt if covered_to is None else max(covered_to, e_dt)
         games[friend] = [r for r in rows if r[0] != "ally"] + kept
@@ -639,14 +655,18 @@ def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
             c = clip(s_dt, e_dt)
             if c:
                 games.setdefault(friend, []).append((source, game, plat, c[0], c[1]))
-    games = _cap_ally(games, store.device_minutes(today) if hasattr(store, "device_minutes") else {})
+    cuts = set()
+    games = _cap_ally(games, store.device_minutes(today) if hasattr(store, "device_minutes") else {}, cuts)
+    # 5.9.0: the end of an in-progress session (held in memory) is "now".
+    live_ends = {(friend, e_dt) for friend, _src, _g, _s, e_dt, _p in (extra_games or [])}
 
     out = {}
     for friend in set(online) | set(games):
         rows = games.get(friend, [])
+        segs = []
         if friend in steam_friends:
             intervals = [(s, e, g, _PRIO.get(src, 1), src, plat) for (src, g, plat, s, e) in rows]
-            tot, per, psrc, pplat = resolve_precedence(intervals)
+            tot, per, psrc, pplat = resolve_precedence(intervals, segs)
         else:
             # Xbox time is actual gameplay, not account-online presence. Xbox
             # Network "online" can be a PC Xbox app, Game Pass, or lingering
@@ -655,7 +675,7 @@ def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
             # basis Steam-primary uses); online_sessions stay for diagnostics.
             intervals = [(s, e, g, _PRIO.get(src, 1), src, plat)
                          for (src, g, plat, s, e) in rows if src in ("xbox", "ally")]
-            tot, per, psrc, pplat = resolve_precedence(intervals)
+            tot, per, psrc, pplat = resolve_precedence(intervals, segs)
         # Sources and per-game platform both come from the WINNERS of the precedence
         # merge, not from every source/row that shared a title. So a Steam game that
         # also surfaces under Xbox presence at the same instant shows Steam only with
@@ -665,7 +685,25 @@ def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
             "friend": friend, "date": today, "minutes": round(tot),
             "games": [{"game": g, "minutes": round(mn), "platform": pplat.get(g)} for g, mn in per.items() if round(mn) > 0],
             "sources": sources,
+            # 5.9.0: the day's sessions as credited (after Game Pass copies,
+            # the day cut and the Ally cap), for start and end times.
+            "sessions": [_session_out(friend, a, b, g, src, plat, cuts, live_ends) for (a, b, g, src, plat) in segs
+                         if _mins(a, b) >= 1],
         }
+    return out
+
+
+def _iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _session_out(friend, a, b, game, source, platform, cuts, live_ends):
+    out = {"game": game, "source": source, "platform": platform,
+           "start": _iso(a), "end": _iso(b), "minutes": round(_mins(a, b))}
+    if source == "ally" and (friend, b) in cuts:
+        out["capped"] = True
+    if (friend, b) in live_ends:
+        out["live"] = True
     return out
 
 
@@ -1764,6 +1802,22 @@ def selftest():
     st3.put_device_day("P1", "2026-12-25", 90)
     d25 = compute_daily(st3, utc, set(), day=date(2026, 12, 25))
     assert d25["P1"]["minutes"] == 60 + 90, d25           # ally cut to screen time; Halo kept
+    # 5.9.0: the day's sessions as credited, start and end, the cut one flagged
+    ss = d25["P1"]["sessions"]
+    assert [(x["game"], x["start"], x["end"], x["minutes"]) for x in ss] == [
+        ("Halo", "2026-12-25T12:00:00Z", "2026-12-25T13:00:00Z", 60),
+        ("Minecraft for Windows", "2026-12-25T20:00:00Z", "2026-12-25T21:30:00Z", 90)], ss
+    assert ss[1].get("capped") is True and "capped" not in ss[0], ss
+    # back-to-back stretches of one game are one session; a gap makes two
+    segs = []
+    resolve_precedence([(Z(25, 9, 0), Z(25, 9, 30), "G", 2, "xbox", None),
+                        (Z(25, 9, 30), Z(25, 10, 0), "G", 2, "xbox", None),
+                        (Z(25, 11, 0), Z(25, 11, 20), "G", 2, "xbox", None)], segs)
+    assert [(a.hour, a.minute, b.hour, b.minute) for a, b, *_ in segs] == [(9, 0, 10, 0), (11, 0, 11, 20)], segs
+    # an in-progress session ends "now" and says so
+    live = compute_daily(st3, utc, set(), day=date(2026, 12, 25),
+                         extra_games=[("P2", "xbox", "Halo", Z(25, 15, 0), Z(25, 15, 40), "Xbox One")])
+    assert live["P2"]["sessions"][0].get("live") is True, live["P2"]
     st3.set_device_day("P1", "2026-12-25", 30)            # a lower reading never shrinks it
     assert st3.device_minutes("2026-12-25")["P1"] == 90
     # 0 is a real figure: the device wasn't used, so no ally time (5.8.2)

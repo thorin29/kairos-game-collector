@@ -230,12 +230,21 @@ Fixed timing constants (not env): online/Steam coalesce gap 5 min, flush loop
       "minutes": 143,
       "games": [ { "game": "Grounded", "minutes": 143, "platform": "Windows" } ],
       "platforms": ["steam"],
+      "sessions": [ { "game": "Grounded", "source": "steam", "platform": "Windows",
+                      "start": "2026-09-19T19:02:00Z", "end": "2026-09-19T21:25:00Z",
+                      "minutes": 143 } ],
       "status": { "gamerscore": 1240, "gamerpic": "https://…",
                   "hasGamePass": true, "msBalance": "$12.50" }
     }
   ]
 }
 ```
+
+`sessions` (5.9.0) are the day's credited stretches, after Game Pass copies
+are dropped, sessions are cut to the day and Ally time to screen time; the
+same timeline the total comes from, one entry per run of one game. `capped`
+marks an Ally session cut at screen time, `live` one still going. Kairos shows
+them as start and end times; `--backfill` re-sends them for earlier days.
 
 Response: `{ "matched": [...names], "unmatched": [...] }`. The push is
 **idempotent** — Kairos upserts the day and replaces the whole game breakdown, so
