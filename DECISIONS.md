@@ -201,7 +201,10 @@ Minecraft Java is only app-open time via `ally`, below).
   start and end are EACH within `SHARED_TOL` of the other's. The first version
   rounded both times into `SHARED_TOL` buckets, which split a pair that
   straddled a bucket edge (12:00:29 and 12:00:31 land in different minutes), so
-  a passenger's copy could survive and be credited.
+  a passenger's copy could survive and be credited. 5.7.1 then kept the
+  groups keyed by title alone, so a later session of the same game replaced an
+  earlier pair and it went unchecked; 5.8.1 checks every group (25 Dec: two
+  shared sessions, 77 min, were still credited to the host).
 - **Accepted limit.** If the host genuinely plays the same title on the other
   console with boundaries inside the tolerance, their session is dropped. It
   requires two consoles, the same game and coincident start AND stop; the

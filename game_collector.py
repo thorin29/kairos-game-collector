@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.8.0"
+COLLECTOR_VERSION = "5.8.1"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -519,8 +519,10 @@ def _drop_shared_console_duplicates(games, share_hosts, tz):
                 break
         else:
             groups.append([(friend, r)])
-    sig = {(hits[0][1][1],): hits for hits in groups}
-    for key, hits in sig.items():
+    # Every group on its own (5.8.1): keyed by title alone, a later session of
+    # the same game replaced an earlier one, so most pairs were never checked.
+    for hits in groups:
+        key = (hits[0][1][1],)
         friends = {f for f, _ in hits}
         if len(friends) < 2:
             continue
@@ -1721,6 +1723,17 @@ def selftest():
             "P2": [("xbox", "Fortnite", "Xbox Series X|S", S(12, 0, 31), S(14, 0, 31))]}
     g = _drop_shared_console_duplicates(edge, {"P1"}, timezone.utc)
     assert g["P1"] == [] and len(g["P2"]) == 1, g
+
+    # Several sessions of one game: every pair is checked, not just the last (5.8.1).
+    _shared_logged.clear()
+    many = {"P1": [("xbox", "Minecraft", "Xbox One", H(10, 0), H(10, 30)),
+                   ("xbox", "Minecraft", "Xbox One", H(14, 28), H(14, 57)),
+                   ("xbox", "Minecraft", "Xbox One", H(18, 0), H(18, 45))],
+            "P2": [("xbox", "Minecraft", "Xbox One", H(14, 28), H(14, 57)),
+                   ("xbox", "Minecraft", "Xbox One", H(20, 0), H(20, 15))]}
+    g = _drop_shared_console_duplicates(many, {"P1"}, timezone.utc)
+    assert [(r[3].hour, r[3].minute) for r in g["P1"]] == [(10, 0), (18, 0)], g
+    assert len(g["P2"]) == 2, g
 
     # The host playing alone is never dropped.
     _shared_logged.clear()
