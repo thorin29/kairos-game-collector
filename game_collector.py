@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.9.0"
+COLLECTOR_VERSION = "5.9.1"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -592,7 +592,9 @@ def _cap_ally(games, device, cuts=None):
                 if end > s_dt:
                     kept.append((source, game, plat, s_dt, end))
                     if cuts is not None:
-                        cuts.add((friend, end))     # 5.9.0: shown as "cut at screen time"
+                        # 5.9.0: shown as "cut at screen time"; 5.9.1: with when
+                        # the game was really closed, so the times aren't made up.
+                        cuts[(friend, end)] = e_dt
                 left = 0
             covered_to = e_dt if covered_to is None else max(covered_to, e_dt)
         games[friend] = [r for r in rows if r[0] != "ally"] + kept
@@ -655,7 +657,7 @@ def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
             c = clip(s_dt, e_dt)
             if c:
                 games.setdefault(friend, []).append((source, game, plat, c[0], c[1]))
-    cuts = set()
+    cuts = {}
     games = _cap_ally(games, store.device_minutes(today) if hasattr(store, "device_minutes") else {}, cuts)
     # 5.9.0: the end of an in-progress session (held in memory) is "now".
     live_ends = {(friend, e_dt) for friend, _src, _g, _s, e_dt, _p in (extra_games or [])}
@@ -701,7 +703,11 @@ def _session_out(friend, a, b, game, source, platform, cuts, live_ends):
     out = {"game": game, "source": source, "platform": platform,
            "start": _iso(a), "end": _iso(b), "minutes": round(_mins(a, b))}
     if source == "ally" and (friend, b) in cuts:
+        # 5.9.1: which of the open minutes were play isn't known, so the session
+        # also carries when the game was closed: Kairos shows the window it was
+        # open, with `minutes` as the time counted.
         out["capped"] = True
+        out["openEnd"] = _iso(cuts[(friend, b)])
     if (friend, b) in live_ends:
         out["live"] = True
     return out
@@ -1539,7 +1545,9 @@ def selftest():
     assert fmt_balance("unknown") is None
     # Rollup: an Xbox account merely ONLINE with no game logs 0 (the old code
     # counted online presence as game time); a real game still counts.
-    now = datetime.now(timezone.utc)
+    # Midday today (5.9.1): near midnight the sessions crossed into tomorrow
+    # and were cut to the day, failing the test for an hour a night.
+    now = datetime.now(timezone.utc).replace(hour=8, minute=0, second=0, microsecond=0)
     st = Store(":memory:")
     st.add_online("P2", "xbox", now, now + timedelta(minutes=274), 274.0)
     st.add_game("P3", "xbox", "ARK", now, now + timedelta(minutes=53), 53.0)
@@ -1808,6 +1816,8 @@ def selftest():
         ("Halo", "2026-12-25T12:00:00Z", "2026-12-25T13:00:00Z", 60),
         ("Minecraft for Windows", "2026-12-25T20:00:00Z", "2026-12-25T21:30:00Z", 90)], ss
     assert ss[1].get("capped") is True and "capped" not in ss[0], ss
+    # 5.9.1: a cut session says when the game was really closed
+    assert ss[1]["openEnd"] > ss[1]["end"] and "openEnd" not in ss[0], ss
     # back-to-back stretches of one game are one session; a gap makes two
     segs = []
     resolve_precedence([(Z(25, 9, 0), Z(25, 9, 30), "G", 2, "xbox", None),

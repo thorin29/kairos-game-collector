@@ -243,7 +243,10 @@ Fixed timing constants (not env): online/Steam coalesce gap 5 min, flush loop
 `sessions` (5.9.0) are the day's credited stretches, after Game Pass copies
 are dropped, sessions are cut to the day and Ally time to screen time; the
 same timeline the total comes from, one entry per run of one game. `capped`
-marks an Ally session cut at screen time, `live` one still going. Kairos shows
+marks an Ally session cut at screen time, with `openEnd` (5.9.1) when the game
+was really closed: which of its open minutes were play isn't known, so Kairos
+shows the window it was open and `minutes` as the time counted. `live` marks
+one still going. Kairos shows
 them as start and end times; `--backfill` re-sends them for earlier days.
 
 Response: `{ "matched": [...names], "unmatched": [...] }`. The push is

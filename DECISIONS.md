@@ -372,6 +372,12 @@ Minecraft Java is only app-open time via `ally`, below).
   source a minute or less apart join. Sending raw stored sessions instead was
   rejected: they overlap, include the passenger copies and the idle Ally tail,
   and would contradict the totals beside them.
+- **A cut Ally session's times aren't invented (5.9.1).** The cap keeps a
+  session's first minutes, so a game left open overnight read as played from
+  midnight to 2:53 am. The minutes are right; which minutes were play isn't
+  known. A cut session now also sends `openEnd`, when the game was closed, and
+  Kairos shows the open window with the counted time rather than a start and
+  end that look exact.
 
 ## Storage
 
