@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.7.0"
+COLLECTOR_VERSION = "5.7.1"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -483,14 +483,22 @@ def _drop_shared_console_duplicates(games, share_hosts, tz):
     """
     if not share_hosts:
         return games
-    sig = {}
-    for friend, rows in games.items():
-        for r in rows:
-            source, game, plat, s_dt, e_dt = r
-            if source != "xbox":
-                continue              # only console presence can be shared this way
-            key = (game, round(s_dt.timestamp() / SHARED_TOL), round(e_dt.timestamp() / SHARED_TOL))
-            sig.setdefault(key, []).append((friend, r))
+    # Group sessions pairwise: same title, start AND end each within SHARED_TOL.
+    # (Rounding both times into SHARED_TOL buckets split a pair that straddled a
+    # bucket edge — 12:00:29 and 12:00:31 — so a passenger copy could survive.)
+    xb = [(friend, r) for friend, rows in games.items() for r in rows if r[0] == "xbox"]
+    groups = []
+    for friend, r in xb:
+        _, game, _, s_dt, e_dt = r
+        for g in groups:
+            _, g_game, _, g_s, g_e = g[0][1]
+            if (g_game == game and abs((s_dt - g_s).total_seconds()) <= SHARED_TOL
+                    and abs((e_dt - g_e).total_seconds()) <= SHARED_TOL):
+                g.append((friend, r))
+                break
+        else:
+            groups.append([(friend, r)])
+    sig = {(hits[0][1][1],): hits for hits in groups}
     for key, hits in sig.items():
         friends = {f for f, _ in hits}
         if len(friends) < 2:
@@ -1625,6 +1633,14 @@ def selftest():
            "P2": [("xbox", "Minecraft", "Xbox Series X|S", H(12, 51), H(13, 40))]}
     g = _drop_shared_console_duplicates(two, {"P1"}, timezone.utc)
     assert len(g["P1"]) == 1 and len(g["P2"]) == 1, g
+
+    # Times either side of a minute edge still pair (v: pairwise match, Dec 2026).
+    _shared_logged.clear()
+    S = lambda h, m, sec: datetime(2026, 3, 1, h, m, sec, tzinfo=timezone.utc)
+    edge = {"P1": [("xbox", "Fortnite", "Xbox Series X|S", S(12, 0, 29), S(14, 0, 29))],
+            "P2": [("xbox", "Fortnite", "Xbox Series X|S", S(12, 0, 31), S(14, 0, 31))]}
+    g = _drop_shared_console_duplicates(edge, {"P1"}, timezone.utc)
+    assert g["P1"] == [] and len(g["P2"]) == 1, g
 
     # The host playing alone is never dropped.
     _shared_logged.clear()

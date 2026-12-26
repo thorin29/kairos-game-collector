@@ -186,6 +186,11 @@ Minecraft Java is only app-open time via `ally`, below).
 - **Rejected: deleting the duplicate at write time.** Sessions are stored raw and
   crediting is derived at read time, so the DB keeps the evidence and the rule
   can change without a backfill.
+- **Matched pairwise (5.7.1).** Two sessions pair when the title matches and
+  start and end are EACH within `SHARED_TOL` of the other's. The first version
+  rounded both times into `SHARED_TOL` buckets, which split a pair that
+  straddled a bucket edge (12:00:29 and 12:00:31 land in different minutes), so
+  a passenger's copy could survive and be credited.
 - **Accepted limit.** If the host genuinely plays the same title on the other
   console with boundaries inside the tolerance, their session is dropped. It
   requires two consoles, the same game and coincident start AND stop; the
