@@ -160,7 +160,8 @@ Minecraft Java is only app-open time via `ally`, below).
   screen time is used up; the rest is cut. The tail of the day is where a game
   left open sits, so that's what goes. Xbox and Steam are confirmed sessions
   and are never cut. No figure for a day (console-only children, days before
-  5.8.0) means no cut; `--screen-time DAY FRIEND MINUTES` sets one from the
+  5.8.0) means no cut, while a figure of 0 (5.8.2) means the device wasn't used
+  and all of that day's ally time goes; `--screen-time DAY FRIEND MINUTES` sets one from the
   Microsoft Family app so `--backfill` can correct a past day. The live warning
   stays for the case the cap can't cover.
 - **Rejected: Microsoft's own screen-time report as a correctness check.** The

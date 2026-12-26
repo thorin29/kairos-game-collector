@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.8.1"
+COLLECTOR_VERSION = "5.8.2"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -551,12 +551,15 @@ def _cap_ally(games, device):
     keep their minutes in time order until the screen time is used up; the rest
     (the end of the day, where a game left open sits) is cut. Xbox and Steam
     sessions are confirmed play and are never cut. No screen time for the day
-    (console-only children, days before it was recorded): nothing is cut.
+    (days before it was recorded): nothing is cut. A figure of 0 (5.8.2) means
+    the device wasn't used, so all of that day's ally time goes.
     """
     for friend, rows in games.items():
         budget = device.get(friend)
-        if not budget or budget <= 0:
-            continue
+        if budget is None:
+            continue                  # no figure for the day: nothing to cut
+        # 0 is a real figure (5.8.2): the device wasn't used, so no ally time.
+        budget = max(0.0, budget)
         ally = sorted((r for r in rows if r[0] == "ally"), key=lambda r: r[3])
         if not ally:
             continue
@@ -1763,6 +1766,10 @@ def selftest():
     assert d25["P1"]["minutes"] == 60 + 90, d25           # ally cut to screen time; Halo kept
     st3.set_device_day("P1", "2026-12-25", 30)            # a lower reading never shrinks it
     assert st3.device_minutes("2026-12-25")["P1"] == 90
+    # 0 is a real figure: the device wasn't used, so no ally time (5.8.2)
+    g0 = _cap_ally({"P1": [("ally", "A", "ally", Z(25, 10, 0), Z(25, 11, 0)),
+                           ("xbox", "H", "Xbox One", Z(25, 12, 0), Z(25, 13, 0))]}, {"P1": 0.0})
+    assert [r[1] for r in g0["P1"]] == ["H"], g0
     # in order: earlier ally sessions keep their time, the late one is cut
     g = _cap_ally({"P1": [("ally", "A", "ally", Z(25, 10, 0), Z(25, 11, 0)),
                           ("ally", "B", "ally", Z(25, 20, 0), Z(25, 23, 0))]}, {"P1": 90})
