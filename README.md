@@ -193,6 +193,16 @@ live status (balance, gamerscore, Game Pass) is not backdated.
 docker exec game-collector python3 game_collector.py --backfill 2026-11-12:2026-11-14 --dry-run
 ```
 
+Since 5.8.0 a session counts only inside the day (one running past midnight is
+split across the two days), and a child's **ally** time each day is capped at
+their device screen time, which the collector now stores per day. For a day
+before that was stored, set it from the Microsoft Family app, then backfill:
+
+```
+docker exec game-collector python3 game_collector.py --screen-time 2026-12-25 <name> 300
+docker exec game-collector python3 game_collector.py --backfill 2026-12-25
+```
+
 The collector also compares each child's credited **ally** time against their own
 Family Safety screen-time figure on every push. Ally time exceeding device time
 means a background app is being counted as a game; a warning naming the biggest

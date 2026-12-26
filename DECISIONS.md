@@ -152,6 +152,17 @@ Minecraft Java is only app-open time via `ally`, below).
   each push and logs a warning naming the biggest ally title. It is **diagnostic
   only and alters nothing**: silently trimming the number would hide the cause,
   and the cause is always a background app that belongs in `NOT_GAME_APPS`.
+- **Revised (5.8.0): the ceiling now cuts.** The "always a background app"
+  premise failed on 25 Dec: Minecraft left open on the Ally from mid-afternoon
+  to the next morning credited 17 h — a real game, nothing to deny. Device
+  screen time is stored per day (`device_days`, the highest reading of the day)
+  and `compute_daily` keeps each day's ally sessions in time order until that
+  screen time is used up; the rest is cut. The tail of the day is where a game
+  left open sits, so that's what goes. Xbox and Steam are confirmed sessions
+  and are never cut. No figure for a day (console-only children, days before
+  5.8.0) means no cut; `--screen-time DAY FRIEND MINUTES` sets one from the
+  Microsoft Family app so `--backfill` can correct a past day. The live warning
+  stays for the case the cap can't cover.
 - **Rejected: Microsoft's own screen-time report as a correctness check.** The
   weekly Xbox summary is console-on time (dashboard, store, apps), not play, and
   its own header disagreed with the sum of its daily bars by 38 min. It is an
@@ -195,6 +206,16 @@ Minecraft Java is only app-open time via `ally`, below).
   console with boundaries inside the tolerance, their session is dropped. It
   requires two consoles, the same game and coincident start AND stop; the
   duplicate case is far commoner.
+
+## A session counts only inside its day (5.8.0)
+
+- **Observed.** Sessions were credited whole to the day they started, so one
+  running past midnight put all its minutes on the first day: 25 Dec showed
+  1,307 minutes (almost 22 h) for one child, 9 h of it from the next morning.
+- **Decision.** `compute_daily` cuts every session to the local day it's
+  totalling, and a session that started the day before counts on this day for
+  the part after midnight. Shared-console copies are matched on the sessions as
+  recorded, before the cut.
 
 ## Backfill: correcting history, not rewriting it
 

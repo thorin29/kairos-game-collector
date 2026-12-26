@@ -74,7 +74,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.7.1"
+COLLECTOR_VERSION = "5.8.0"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -373,7 +373,9 @@ class Store:
                  id INTEGER PRIMARY KEY AUTOINCREMENT, friend TEXT, source TEXT DEFAULT 'xbox',
                  game TEXT, start_utc TEXT, end_utc TEXT, minutes REAL);
                CREATE TABLE IF NOT EXISTS app_review(
-                 app TEXT PRIMARY KEY, friend TEXT, first_seen_utc TEXT, minutes REAL);"""
+                 app TEXT PRIMARY KEY, friend TEXT, first_seen_utc TEXT, minutes REAL);
+               CREATE TABLE IF NOT EXISTS device_days(
+                 friend TEXT, day TEXT, minutes REAL, PRIMARY KEY(friend, day));"""
         )
         for t in ("online_sessions", "game_sessions"):
             try:
@@ -410,6 +412,25 @@ class Store:
 
     def online_rows(self):
         return self.db.execute("SELECT friend,source,start_utc,end_utc,minutes FROM online_sessions").fetchall()
+
+    def set_device_day(self, friend, day, minutes):
+        """A child's device screen time for a local day (5.8.0): the most it
+        has read, so a later lower reading (a sensor reset) never shrinks it."""
+        self.db.execute(
+            "INSERT INTO device_days(friend,day,minutes) VALUES(?,?,?) "
+            "ON CONFLICT(friend,day) DO UPDATE SET minutes=MAX(minutes, excluded.minutes)",
+            (friend, day, float(minutes)))
+        self.db.commit()
+
+    def put_device_day(self, friend, day, minutes):
+        """Set a day's device screen time outright (--screen-time)."""
+        self.db.execute("INSERT OR REPLACE INTO device_days(friend,day,minutes) VALUES(?,?,?)",
+                        (friend, day, float(minutes)))
+        self.db.commit()
+
+    def device_minutes(self, day):
+        return {f: m for f, m in self.db.execute(
+            "SELECT friend, minutes FROM device_days WHERE day=?", (day,)).fetchall()}
 
     def game_rows(self):
         return self.db.execute("SELECT friend,source,game,start_utc,end_utc,minutes,platform FROM game_sessions").fetchall()
@@ -518,6 +539,45 @@ def _drop_shared_console_duplicates(games, share_hosts, tz):
     return games
 
 
+def _cap_ally(games, device):
+    """Ally time can't pass the device's own screen time (5.8.0).
+
+    Ally minutes are per-app counters, which keep ticking while a game is merely
+    left running — Minecraft left open on the Ally from mid-afternoon to the next
+    morning credited 17 h. The device's screen time only counts while it's in
+    use, and a child can't play longer than that. So each day's ally sessions
+    keep their minutes in time order until the screen time is used up; the rest
+    (the end of the day, where a game left open sits) is cut. Xbox and Steam
+    sessions are confirmed play and are never cut. No screen time for the day
+    (console-only children, days before it was recorded): nothing is cut.
+    """
+    for friend, rows in games.items():
+        budget = device.get(friend)
+        if not budget or budget <= 0:
+            continue
+        ally = sorted((r for r in rows if r[0] == "ally"), key=lambda r: r[3])
+        if not ally:
+            continue
+        left = budget * 60.0
+        kept, covered_to = [], None
+        for (source, game, plat, s_dt, e_dt) in ally:
+            a = s_dt if covered_to is None else max(s_dt, covered_to)
+            if left <= 0:
+                break
+            new_secs = max(0.0, (e_dt - a).total_seconds())
+            if new_secs <= left:
+                kept.append((source, game, plat, s_dt, e_dt))
+                left -= new_secs
+            else:
+                end = a + timedelta(seconds=left)
+                if end > s_dt:
+                    kept.append((source, game, plat, s_dt, end))
+                left = 0
+            covered_to = e_dt if covered_to is None else max(covered_to, e_dt)
+        games[friend] = [r for r in rows if r[0] != "ally"] + kept
+    return games
+
+
 def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
                   share_hosts=None, day=None, not_games=None):
     """Resolved per-person totals + game breakdown for one local day.
@@ -539,6 +599,17 @@ def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
     def today_dt(dt):
         return dt.astimezone(tz).date().isoformat() == today
 
+    # 5.8.0: a session is credited to each day only for the part inside that
+    # local day. Before, a session counted whole on the day it started, so one
+    # left running overnight put 17 h on one day and a day could pass 24 h.
+    d0 = datetime.fromisoformat(today).replace(tzinfo=tz)
+    day_start = d0.astimezone(timezone.utc)
+    day_end = (d0 + timedelta(days=1)).astimezone(timezone.utc)
+
+    def clip(s_dt, e_dt):
+        a, b = max(s_dt, day_start), min(e_dt, day_end)
+        return (a, b) if b > a else None
+
     online = {}
     for friend, source, s, e, m in store.online_rows():
         if source == "xbox" and today_iso(s):
@@ -548,16 +619,22 @@ def compute_daily(store, tz, steam_friends, extra_online=None, extra_games=None,
             online[friend] = online.get(friend, 0.0) + _mins(s_dt, e_dt)
     games = {}
     deny = not_games or set()
+    raw = {}
     for friend, source, game, s, e, m, plat in store.game_rows():
         if source == "ally" and is_not_game(game, deny):
             continue        # recorded before this app was denied: drop it at read time
-        if today_iso(s):
-            games.setdefault(friend, []).append((source, game, plat, parse_ts(s), parse_ts(e)))
+        raw.setdefault(friend, []).append((source, game, plat, parse_ts(s), parse_ts(e)))
     for friend, source, game, s_dt, e_dt, plat in (extra_games or []):
-        if today_dt(s_dt):
-            games.setdefault(friend, []).append((source, game, plat, s_dt, e_dt))
-
-    games = _drop_shared_console_duplicates(games, share_hosts or set(), tz)
+        raw.setdefault(friend, []).append((source, game, plat, s_dt, e_dt))
+    # Shared-console copies are matched on the sessions as recorded, then the
+    # survivors are cut to the day.
+    raw = _drop_shared_console_duplicates(raw, share_hosts or set(), tz)
+    for friend, rows in raw.items():
+        for (source, game, plat, s_dt, e_dt) in rows:
+            c = clip(s_dt, e_dt)
+            if c:
+                games.setdefault(friend, []).append((source, game, plat, c[0], c[1]))
+    games = _cap_ally(games, store.device_minutes(today) if hasattr(store, "device_minutes") else {})
 
     out = {}
     for friend in set(online) | set(games):
@@ -1011,6 +1088,7 @@ class Client:
         for eid, friend in self.scrsens.items():
             try:
                 self.scr_minutes[friend] = float(states.get(eid, {}).get("state"))
+                self.store.set_device_day(friend, now.astimezone(self.tz).date().isoformat(), self.scr_minutes[friend])
             except (TypeError, ValueError):
                 pass
         for eid, friend in self.appsens.items():
@@ -1057,6 +1135,8 @@ class Client:
             elif eid in self.scrsens:
                 try:
                     self.scr_minutes[self.scrsens[eid]] = float(new)
+                    # 5.8.0: kept per day, so ally time is capped at it (and on backfill).
+                    self.store.set_device_day(self.scrsens[eid], ts.astimezone(self.tz).date().isoformat(), float(new))
                 except (TypeError, ValueError):
                     pass
             elif eid in self.appsens:
@@ -1655,6 +1735,26 @@ def selftest():
     g = _drop_shared_console_duplicates(al, {"P1"}, timezone.utc)
     assert len(g["P1"]) == 1 and len(g["P2"]) == 1, g
 
+    # --- 5.8.0: a session counts only inside the day; ally capped at screen time --
+    st3 = Store(":memory:")
+    utc = timezone.utc
+    Z = lambda d, h, m: datetime(2026, 12, d, h, m, tzinfo=utc)
+    st3.add_game("P1", "ally", "Minecraft for Windows", Z(25, 20, 0), Z(26, 14, 0), 1080.0, "ally")
+    st3.add_game("P1", "xbox", "Halo", Z(25, 12, 0), Z(25, 13, 0), 60.0, "Xbox Series X|S")
+    d25 = compute_daily(st3, utc, set(), day=date(2026, 12, 25))
+    assert d25["P1"]["minutes"] == 60 + 240, d25          # 20:00–24:00 only, plus Halo
+    d26 = compute_daily(st3, utc, set(), day=date(2026, 12, 26))
+    assert d26["P1"]["minutes"] == 14 * 60, d26           # the rest lands on the 26th
+    st3.put_device_day("P1", "2026-12-25", 90)
+    d25 = compute_daily(st3, utc, set(), day=date(2026, 12, 25))
+    assert d25["P1"]["minutes"] == 60 + 90, d25           # ally cut to screen time; Halo kept
+    st3.set_device_day("P1", "2026-12-25", 30)            # a lower reading never shrinks it
+    assert st3.device_minutes("2026-12-25")["P1"] == 90
+    # in order: earlier ally sessions keep their time, the late one is cut
+    g = _cap_ally({"P1": [("ally", "A", "ally", Z(25, 10, 0), Z(25, 11, 0)),
+                          ("ally", "B", "ally", Z(25, 20, 0), Z(25, 23, 0))]}, {"P1": 90})
+    assert [(r[1], (r[4] - r[3]).total_seconds() / 60) for r in g["P1"]] == [("A", 60.0), ("B", 30.0)], g
+
     # --- backfill: a day recorded before a fix recomputes under current rules --
     st2 = Store(":memory:")
     B = lambda d, h, m: datetime(2026, 11, d, h, m, tzinfo=timezone.utc)
@@ -1822,6 +1922,18 @@ def main():
         return print_summary(store, tz, set(steam_ids),
                              set(x.strip() for x in os.getenv("GAMEPASS_HOSTS", "").split(",") if x.strip()),
                              _parse_not_games(os.getenv("NOT_GAME_APPS", "")))
+    if "--screen-time" in sys.argv:
+        # 5.8.0: set a past day's device screen time (from Microsoft Family) so
+        # --backfill can cap that day's ally time: --screen-time DAY FRIEND MINUTES.
+        i = sys.argv.index("--screen-time")
+        try:
+            day, friend, mins = sys.argv[i + 1], sys.argv[i + 2], float(sys.argv[i + 3])
+            date.fromisoformat(day)
+        except (IndexError, ValueError):
+            sys.exit("--screen-time needs DAY (YYYY-MM-DD), FRIEND and MINUTES.")
+        store.put_device_day(friend, day, mins)
+        print(f"{friend} {day}: device screen time {mins:.0f}m. Run --backfill {day} to recompute.")
+        return
     if "--backfill" in sys.argv:
         i = sys.argv.index("--backfill")
         if i + 1 >= len(sys.argv):
