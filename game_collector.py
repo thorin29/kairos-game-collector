@@ -26,10 +26,10 @@ Env:
   GAMETIME_INGEST_TOKEN                shared secret (same value set on Kairos)
   GAMEPASS_HOSTS                       accounts that sign in on another child's
                                        console to share Game Pass. When such an
-                                       account's Xbox session is an exact
-                                       duplicate of another child's (same title,
-                                       same start and end), it is the passenger
-                                       and is not credited. Comma separated.
+                                       account's Xbox session lies inside another
+                                       child's session of the same title, it is
+                                       the passenger and is not credited. Comma
+                                       separated.
   SHARED_TOL_SEC (60)                  how close two sessions must be to count as
                                        the same console session.
   NOT_GAME_APPS                        denylist for the "ally" PC source: browsers,
@@ -59,6 +59,10 @@ Modes:
                                        ending yesterday). Limited to what SQLite
                                        still holds (RETAIN_DAYS).
 
+  --replay-ha DAY [--dry-run]          rebuild a day's Xbox sessions from Home
+                                       Assistant's history (about 10 days back),
+                                       replace them in SQLite, then --backfill it.
+
 Usage: run live | --summary | --selftest
 """
 from __future__ import annotations
@@ -74,7 +78,7 @@ except Exception:
     websockets = None
 
 UNSET = {"", "none", "unknown", "unavailable"}
-COLLECTOR_VERSION = "5.9.1"
+COLLECTOR_VERSION = "5.10.0"
 COALESCE_GAP = timedelta(minutes=5)
 # How long a game session stays reconnectable after the game signal drops. If the
 # SAME game is confirmed again within this window, the two pieces are joined and
@@ -116,6 +120,14 @@ WATCHDOG_INTERVAL = 60
 RELOAD_RETRY = timedelta(minutes=30)
 STEAM_POLL = 60
 PUSH_INTERVAL = 300   # push rollups+status to Kairos every 5 min
+# 5.10.0: after an account signs out, Xbox presence keeps repeating its last
+# game for hours (flipping between "Fortnite" and "Last seen 3h ago" every poll).
+# A sign-out blocks that title until it's shown steadily (real play that carried
+# on) or hasn't shown at all for a while (the repeat has stopped).
+SIGNOUT_STEADY = timedelta(minutes=10)
+SIGNOUT_QUIET = timedelta(minutes=20)
+# A last-seen time first read at startup counts as a sign-out this recent.
+SIGNOUT_STARTUP = timedelta(hours=12)
 DEFAULT_DB = os.path.join(os.path.dirname(os.path.abspath(__file__)), "game_playtime.db")
 
 
@@ -126,6 +138,16 @@ def parse_ts(s):
         dt = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
     except ValueError:
         return datetime.now(timezone.utc)
+    return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
+
+
+def parse_dt(s):
+    """A real timestamp or None (never "now", unlike parse_ts): a last-seen
+    sensor reading "unknown" must not look like a sign-out."""
+    try:
+        dt = datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return None
     return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).astimezone(timezone.utc)
 
 
@@ -245,7 +267,8 @@ class Coalescer:
 
 # ---------------------------------------------------------------- engine
 class Engine:
-    def __init__(self, on_online, on_game, use_last_online=True, label=None, game_gap=COALESCE_GAP):
+    def __init__(self, on_online, on_game, use_last_online=True, label=None, game_gap=COALESCE_GAP,
+                 signout=False, on_block=None):
         self.on_online_cb = on_online
         self.on_game_cb = on_game
         self.label = label          # set (e.g. "xbox") to log state transitions
@@ -258,6 +281,14 @@ class Engine:
         self.online: dict[str, bool] = {}   # authoritative ONLINE-sensor state
         self.oc = Coalescer(self._emit_online)                # online: default gap
         self.gc = Coalescer(self._emit_game, gap=game_gap)    # game: reconnect window
+        # 5.10.0 (Xbox): a sign-out ends the game there and blocks its title
+        # while presence keeps repeating it. friend -> (title, signed out at).
+        self.signout = signout
+        self.on_block = on_block            # persist a block change (friend, title|None, at)
+        self.lo_max: dict[str, datetime] = {}
+        self.blocked: dict[str, tuple] = {}
+        self.steady: dict[str, datetime] = {}      # recordable since (ignoring a block)
+        self.title_seen: dict[str, datetime] = {}  # blocked title last shown
 
     def _emit_online(self, friend, label, start, end, meta=None):
         if self.use_last_online:
@@ -287,9 +318,67 @@ class Engine:
             self.plat[friend] = platform
         self._recompute(friend, ts)
 
-    def set_last_online(self, friend, dt):
+    def set_last_online(self, friend, dt, ts=None):
         if dt:
             self.last_online[friend] = dt
+        if not (self.signout and dt):
+            return
+        prev = self.lo_max.get(friend)
+        # The sensor flips between the new time and an old cached one: only a
+        # time later than any seen is a sign-out.
+        if prev is not None and dt <= prev:
+            return
+        self.lo_max[friend] = dt
+        if prev is None:
+            # First reading (startup): a sign-out only if recent and a title is
+            # still showing, i.e. presence may be repeating it right now.
+            title = self.np.get(friend)
+            if ts and title and ts - dt <= SIGNOUT_STARTUP:
+                self._block(friend, title, dt)
+            return
+        self._signed_out(friend, dt, ts or dt)
+
+    def _signed_out(self, friend, at, ts):
+        """The account signed out at `at`: its game ends there, with no bridge,
+        and the title is blocked while presence repeats it."""
+        title = None
+        o = self.gc.open.pop(friend, None)
+        if o:
+            title = o[0]
+            if at > o[1]:
+                self.on_game_cb(friend, o[0], o[1], at, _mins(o[1], at), o[2])
+            # Opened after the sign-out: only the repeat, nothing to keep.
+        p = self.gc.pending.pop(friend, None)
+        if p:
+            title = title or p[0]
+            end = min(p[2], at)
+            if end > p[1]:
+                self.on_game_cb(friend, p[0], p[1], end, _mins(p[1], end), p[3])
+        title = title or self.np.get(friend)
+        if title:
+            self._block(friend, title, at)
+            if self.label:
+                print(f"  [{self.label}] {friend:<14} signed out at {at:%H:%M:%S}Z — "
+                      f"\"{title}\" is only presence repeating now", flush=True)
+        self.steady.pop(friend, None)
+        self._recompute(friend, ts)
+
+    def _block(self, friend, title, at):
+        self.blocked[friend] = (title, at)
+        self.title_seen[friend] = at
+        if self.on_block:
+            self.on_block(friend, title, at)
+
+    def _unblock(self, friend, why, now, start=None):
+        title, _ = self.blocked.pop(friend)
+        self.title_seen.pop(friend, None)
+        if self.on_block:
+            self.on_block(friend, None, None)
+        if self.label:
+            print(f"  [{self.label}] {friend:<14} \"{title}\" counts again ({why})", flush=True)
+        if start is not None:
+            self.gc.start(friend, title, start, self.plat.get(friend))
+        self._recompute(friend, now)
 
     def _recompute(self, friend, ts):
         # The ONLINE sensor is the only thing that may count Xbox time. now_playing
@@ -297,6 +386,18 @@ class Engine:
         # now_playing can never manufacture Xbox time when online says off.
         title = self.np.get(friend); ig = self.ig.get(friend)
         recording = self.online.get(friend) is True and title is not None and ig is not False
+        b = self.blocked.get(friend)
+        if b:
+            if recording and title != b[0]:
+                self._unblock(friend, "a different game", ts)
+                return
+            if title == b[0]:
+                self.title_seen[friend] = ts
+            if recording:
+                self.steady.setdefault(friend, ts)
+            else:
+                self.steady.pop(friend, None)
+            recording = False
         if recording:
             # Capture the device on the session as it opens; the coalescer keeps it
             # with that session so a later game/device can't relabel it.
@@ -313,8 +414,14 @@ class Engine:
         if not self.label:
             return
         online = self.online.get(friend); plat = self.plat.get(friend)
+        b = self.blocked.get(friend)
         if recording:
             verdict = f"recording {title}"
+        elif b and title == b[0]:
+            # One line per block, not one per flip of the repeat.
+            verdict = f"not recording (signed out {b[1]:%H:%M}Z; presence repeating)"
+            if self._diag_last.get(friend, "").endswith(verdict):
+                return
         elif online is not True:
             verdict = "not recording (account offline)"
         elif title is None:
@@ -333,6 +440,13 @@ class Engine:
 
     def flush(self, now):
         self.oc.flush_expired(now); self.gc.flush_expired(now)
+        for friend in list(self.blocked):
+            since = self.steady.get(friend)
+            if since is not None and now - since >= SIGNOUT_STEADY:
+                # Shown steadily: real play that carried on, counted from then.
+                self._unblock(friend, "shown steadily", now, start=since)
+            elif since is None and now - self.title_seen.get(friend, now) >= SIGNOUT_QUIET:
+                self._unblock(friend, "the repeat stopped", now)
 
     def flush_all(self, now):
         self.oc.flush_all(now); self.gc.flush_all(now)
@@ -377,7 +491,9 @@ class Store:
                CREATE TABLE IF NOT EXISTS app_review(
                  app TEXT PRIMARY KEY, friend TEXT, first_seen_utc TEXT, minutes REAL);
                CREATE TABLE IF NOT EXISTS device_days(
-                 friend TEXT, day TEXT, minutes REAL, PRIMARY KEY(friend, day));"""
+                 friend TEXT, day TEXT, minutes REAL, PRIMARY KEY(friend, day));
+               CREATE TABLE IF NOT EXISTS xbox_signout(
+                 friend TEXT PRIMARY KEY, last_seen_utc TEXT, title TEXT, at_utc TEXT);"""
         )
         for t in ("online_sessions", "game_sessions"):
             try:
@@ -433,6 +549,30 @@ class Store:
     def device_minutes(self, day):
         return {f: m for f, m in self.db.execute(
             "SELECT friend, minutes FROM device_days WHERE day=?", (day,)).fetchall()}
+
+    # 5.10.0: the latest sign-out per account and the title it blocks, so a
+    # restart neither forgets the block nor takes an old sign-out for a new one.
+    def set_last_seen(self, friend, dt):
+        self.db.execute("INSERT INTO xbox_signout(friend,last_seen_utc) VALUES(?,?) "
+                        "ON CONFLICT(friend) DO UPDATE SET last_seen_utc=excluded.last_seen_utc",
+                        (friend, dt.isoformat())); self.db.commit()
+
+    def set_block(self, friend, title, at):
+        self.db.execute("INSERT INTO xbox_signout(friend,title,at_utc) VALUES(?,?,?) "
+                        "ON CONFLICT(friend) DO UPDATE SET title=excluded.title, at_utc=excluded.at_utc",
+                        (friend, title, at.isoformat() if at else None)); self.db.commit()
+
+    def signouts(self):
+        return self.db.execute("SELECT friend,last_seen_utc,title,at_utc FROM xbox_signout").fetchall()
+
+    def replace_xbox_games(self, day_start, day_end, rows):
+        """--replay-ha: a day's Xbox game sessions, recomputed from HA's history."""
+        self.db.execute("DELETE FROM game_sessions WHERE source='xbox' AND start_utc>=? AND start_utc<?",
+                        (day_start.isoformat(), day_end.isoformat()))
+        for friend, game, a, b, m, plat in rows:
+            self.db.execute("INSERT INTO game_sessions(friend,source,game,start_utc,end_utc,minutes,platform) "
+                            "VALUES(?,?,?,?,?,?,?)", (friend, "xbox", game, a.isoformat(), b.isoformat(), m, plat))
+        self.db.commit()
 
     def game_rows(self):
         return self.db.execute("SELECT friend,source,game,start_utc,end_utc,minutes,platform FROM game_sessions").fetchall()
@@ -507,10 +647,10 @@ def _drop_shared_console_duplicates(games, share_hosts, tz):
     so the collector sees two identical sessions and credits the time twice. HA
     exposes no `is_primary`, `title_id` or console identity to tell them apart.
 
-    What it can tell is that the two sessions are the same console session: same
-    title, same source, and start AND end matching within `SHARED_TOL`. Two
-    children on two consoles stop and start independently, so their boundaries
-    do not coincide to the second.
+    What it can tell is that the two are the same console session: same title,
+    same source, and the host's session inside the other child's (within
+    `SHARED_TOL` at each end). The host account is signed in only while the
+    other child plays, so its presence can't outlast theirs.
 
     The passenger is named by GAMEPASS_HOSTS. Without that config nothing is
     dropped: guessing which child really played would be inventing data, so the
@@ -518,6 +658,27 @@ def _drop_shared_console_duplicates(games, share_hosts, tz):
     """
     if not share_hosts:
         return games
+    # 5.10.0: the host's session is a copy when it sits INSIDE another child's
+    # session of the same title. The host is often signed in after the game
+    # starts, or drops out before it ends, so matching start AND end (5.8.1)
+    # let those copies through.
+    xb = [(friend, r) for friend, rows in games.items() for r in rows if r[0] == "xbox"]
+    for friend, row in xb:
+        if friend not in share_hosts:
+            continue
+        _, game, _, s_dt, e_dt = row
+        player = next((f for f, r in xb if f not in share_hosts and r[1] == game
+                       and (r[3] - s_dt).total_seconds() <= SHARED_TOL
+                       and (e_dt - r[4]).total_seconds() <= SHARED_TOL), None)
+        if player is None:
+            continue
+        games[friend] = [r for r in games[friend] if r is not row]
+        tag = (game, friend)
+        if tag not in _shared_logged:
+            _shared_logged.add(tag)
+            print(f"  [=] {friend} not credited for \"{game}\": inside {player}'s session — "
+                  f"signed in on their console to share Game Pass", flush=True)
+    return games
     # Group sessions pairwise: same title, start AND end each within SHARED_TOL.
     # (Rounding both times into SHARED_TOL buckets split a pair that straddled a
     # bucket edge — 12:00:29 and 12:00:31 — so a passenger copy could survive.)
@@ -752,7 +913,14 @@ class Client:
         self._app_prev: dict[str, dict[str, float]] = {}   # friend -> app -> last minutes
         self._app_seen: dict[str, datetime] = {}           # friend -> last applications event
         self.status: dict[str, dict] = {}
-        self.xbox = Engine(self._mk_online("xbox"), self._mk_game("xbox"), use_last_online=True, label="xbox", game_gap=XBOX_GAME_GAP)
+        self.xbox = Engine(self._mk_online("xbox"), self._mk_game("xbox"), use_last_online=True, label="xbox",
+                           game_gap=XBOX_GAME_GAP, signout=True, on_block=self.store.set_block)
+        for friend, seen, title, at in self.store.signouts():
+            if parse_dt(seen):
+                self.xbox.lo_max[friend] = parse_dt(seen)
+            if title and parse_dt(at):
+                self.xbox.blocked[friend] = (title, parse_dt(at))
+                self.xbox.title_seen[friend] = datetime.now(timezone.utc)
         self.steam = Engine(self._mk_online("steam"), self._mk_game("steam"), use_last_online=False)
         self.ally = Engine(self._mk_online("ally"), self._mk_game("ally"),
                            use_last_online=False, label="ally", game_gap=ALLY_GAME_GAP)
@@ -884,6 +1052,12 @@ class Client:
             except Exception as e:
                 print(f"[!] final push skipped ({e}); sessions are safe in SQLite", flush=True)
         print("[+] graceful shutdown complete", flush=True)
+
+    def _last_seen(self, friend, dt, ts):
+        before = self.xbox.lo_max.get(friend)
+        self.xbox.set_last_online(friend, dt, ts)
+        if self.xbox.lo_max.get(friend) != before:
+            self.store.set_last_seen(friend, self.xbox.lo_max[friend])
 
     async def _flush_loop(self):
         while True:
@@ -1108,8 +1282,10 @@ class Client:
     async def _snapshot(self, ws):
         states = {s["entity_id"]: s for s in await self._cmd(ws, {"type": "get_states"})}
         now = datetime.now(timezone.utc)
+        for eid, friend in self.np.items():          # titles first: a sign-out reads them
+            self.xbox.np[friend] = _norm(states.get(eid, {}).get("state"))
         for eid, friend in self.lo.items():
-            self.xbox.set_last_online(friend, parse_ts(states.get(eid, {}).get("state")))
+            self._last_seen(friend, parse_dt(states.get(eid, {}).get("state")), now)
         self.st_seen = {eid: (parse_ts(states[eid].get("last_changed")), states[eid].get("state"))
                         for eid in self.st if eid in states}
         self.on_raw = {eid: str(states.get(eid, {}).get("state")) for eid in self.on}
@@ -1174,7 +1350,7 @@ class Client:
                 plat = ((d.get("new_state") or {}).get("attributes") or {}).get("platform")
                 self.xbox.set_now_playing(self.np[eid], new, ts, plat)
             elif eid in self.lo:
-                self.xbox.set_last_online(self.lo[eid], parse_ts(new))
+                self._last_seen(self.lo[eid], parse_dt(new), ts)
             elif eid in self.gs:
                 self._set_status(self.gs[eid], "gamerscore", _to_int(new))
             elif eid in self.gp:
@@ -1925,7 +2101,200 @@ def selftest():
     off = Client(None, None, Store(":memory:"), timezone.utc, None, None, {}, None, None)._health()
     assert (off["ha"], off["xbox"], off["steam"]) == ({"state": "off"},) * 3, off
 
+    # 5.10.0 — signed out, presence repeating (1 Jan 2027, from HA's history).
+    # A child played Fortnite 13:10–15:12 and signed out; Xbox then flipped
+    # between "Fortnite" and "Last seen …" every 30–90 s for five hours, and the
+    # last-seen sensor between the sign-out time and an older cached one.
+    D = lambda h, m, sec=0: datetime(2027, 1, 1, h, m, sec, tzinfo=timezone.utc)
+    def play(ev, who, title, a, b):
+        ev += [(a, "online", who, "on", None), (a, "in_game", who, "on", None),
+               (a, "now_playing", who, title, "Xbox One")]
+    def repeat(ev, who, title, a, b, old):
+        t, n = a, 0
+        while t < b:
+            n += 1
+            on = n % 2 == 0
+            ev += [(t, "online", who, "on" if on else "off", None),
+                   (t, "in_game", who, "on" if on else "off", None),
+                   (t, "now_playing", who, title if on else "unknown", "Xbox One"),
+                   (t, "last_online", who, "unknown" if on else old, None)]
+            t += timedelta(seconds=30 + (n * 37) % 90)
+    ev = [(D(12, 0), "last_online", "P3", "2026-12-31T23:53:20+00:00", None)]
+    play(ev, "P3", "Fortnite", D(13, 10, 17), None)
+    ev += [(D(15, 12, 52), "online", "P3", "off", None), (D(15, 12, 52), "in_game", "P3", "off", None),
+           (D(15, 12, 52), "now_playing", "P3", "unknown", None),
+           (D(15, 12, 52), "last_online", "P3", "2027-01-01T15:12:43+00:00", None)]
+    repeat(ev, "P3", "Fortnite", D(15, 13, 24), D(20, 30), "2027-01-01T15:12:43+00:00")
+    done, still = replay(ev, D(21, 0))
+    mine = [(g_, a, b) for f, g_, a, b, m, p in done if f == "P3"]
+    assert mine == [("Fortnite", D(13, 10, 17), D(15, 12, 43))] and not still, (mine, still)
+
+    # The sign-out ends the game even when the last-seen time arrives after a
+    # later flicker, and an OLDER cached last-seen time is never a sign-out.
+    eng_s = Engine(lambda *a: None, lambda f, ga, a, b, m, p=None: g.append((f, ga, a, b)), signout=True)
+    g = []
+    eng_s.set_last_online("P3", D(9, 0), D(12, 0))          # first reading: hours old, nothing open
+    assert "P3" not in eng_s.blocked
+    eng_s.set_online("P3", True, D(13, 0)); eng_s.set_in_game("P3", True, D(13, 0))
+    eng_s.set_now_playing("P3", "Fortnite", D(13, 0))
+    eng_s.set_last_online("P3", D(8, 0), D(13, 30))         # older: ignored
+    assert eng_s.gc.open.get("P3", (None,))[0] == "Fortnite"
+    eng_s.set_last_online("P3", D(14, 0), D(14, 3))         # signed out at 14:00
+    assert g == [("P3", "Fortnite", D(13, 0), D(14, 0))] and eng_s.blocked["P3"][0] == "Fortnite", g
+    # A different game counts at once.
+    eng_s.set_now_playing("P3", "Minecraft", D(14, 5))
+    assert "P3" not in eng_s.blocked and eng_s.gc.open["P3"][0] == "Minecraft"
+
+    # A last-seen tick during real, steady play: the game is blocked, then
+    # counts again from when it was steadily shown (after SIGNOUT_STEADY).
+    ev = []
+    play(ev, "P2", "PEAK", D(18, 0), None)
+    ev.append((D(18, 20), "last_online", "P2", "2027-01-01T18:20:00+00:00", None))
+    ev.append((D(18, 20, 1), "in_game", "P2", "on", None))
+    ev += [(D(19, 0), "online", "P2", "off", None)]
+    done, _ = replay(ev + [(D(12, 0), "last_online", "P2", "2027-01-01T09:00:00+00:00", None)], D(20, 0))
+    tot = sum(m for f, *_r, m, p in [(r[0], r[1], r[2], r[3], r[4], r[5]) for r in done] if f == "P2")
+    assert tot >= 59, done
+
+    # Game Pass: the host signed in after the game started and left a few
+    # seconds early (1 Jan 2027) — still inside the player's session, a copy.
+    _shared_logged.clear()
+    inside = {"P1": [("xbox", "PEAK", "Xbox Series X|S", D(18, 30, 35), D(19, 50, 48))],
+              "P4": [("xbox", "PEAK", "Xbox Series X|S", D(18, 30, 3), D(19, 50, 48))]}
+    g2 = _drop_shared_console_duplicates(inside, {"P1"}, timezone.utc)
+    assert g2["P1"] == [] and len(g2["P4"]) == 1, g2
+    _shared_logged.clear()
+    later = {"P1": [("xbox", "PEAK", "Xbox Series X|S", D(18, 30), D(19, 0))],
+             "P2": [("xbox", "PEAK", "Xbox Series X|S", D(17, 56), D(19, 52))]}
+    assert _drop_shared_console_duplicates(later, {"P1"}, timezone.utc)["P1"] == []
+
+    # The whole day, when the fixture is there (the repo, not the image).
+    fx = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tests", "xbox-2027-01-01.tsv")
+    if os.path.exists(fx):
+        ev = []
+        for line in open(fx, encoding="utf-8"):
+            if line.startswith("#") or not line.strip():
+                continue
+            ts_, kind, who, state, plat = (line.rstrip("\n").split("\t") + [""])[:5]
+            ev.append((parse_ts(ts_), kind, who, state, plat or None))
+        done, still = replay(ev, datetime(2027, 1, 2, 3, 0, tzinfo=timezone.utc))
+        tot = {}
+        for f, g_, a, b, m, p in done:
+            tot[f] = tot.get(f, 0) + m
+        # P3 (credited 7.6 h live): 2 h, then signed out. P4 stopped PEAK at 7:50 PM.
+        assert 120 <= tot.get("P3", 0) <= 125, tot
+        p4 = [(a, b) for f, g_, a, b, m, p in done if f == "P4" and g_ == "PEAK"]
+        assert p4 and max(b for _, b in p4) <= datetime(2027, 1, 2, 1, 51, tzinfo=timezone.utc), p4
+        # P1's PEAK is the Game Pass copy inside P4's.
+        mk1 = {f: [("xbox", g_, p, a, b) for ff, g_, a, b, m, p in done if ff == f] for f in ("P1", "P4")}
+        _shared_logged.clear()
+        assert not [r for r in _drop_shared_console_duplicates(mk1, {"P1"}, timezone.utc)["P1"] if r[1] == "PEAK"]
+
+    # Blocks survive a restart (kept in SQLite).
+    st_ = Store(":memory:")
+    c1 = Client(None, None, st_, timezone.utc, None, None, {}, None, None)
+    c1.xbox.np["P3"] = "Fortnite"
+    c1._last_seen("P3", D(20, 35), D(20, 39))               # first reading, recent: blocks
+    assert c1.xbox.blocked["P3"][0] == "Fortnite"
+    c2 = Client(None, None, st_, timezone.utc, None, None, {}, None, None)
+    assert c2.xbox.blocked["P3"][0] == "Fortnite" and c2.xbox.lo_max["P3"] == D(20, 35)
+
     print("selftest OK \u2713")
+
+
+def replay(events, end, game_gap=None):
+    """Run one day of Home Assistant history through the live Xbox engine (5.10.0).
+
+    `events` are (ts, kind, friend, state, platform), kind one of online,
+    in_game, now_playing, last_online. The engine sees them in order with its
+    20-second flush in between, exactly as live. Returns (finished, still_open):
+    finished sessions as (friend, game, start, end, minutes, platform); still
+    open ones (the live collector will write those) as (friend, game, start).
+    """
+    done = []
+    eng = Engine(lambda *a: None, lambda f, g, a, b, m, p=None: done.append((f, g, a, b, m, p)),
+                 use_last_online=True, game_gap=game_gap or XBOX_GAME_GAP, signout=True)
+    events = sorted(events, key=lambda e: (e[0], e[1] == "last_online"))
+    t = events[0][0] if events else end
+    for ts, kind, friend, state, plat in events:
+        while t + timedelta(seconds=FLUSH_INTERVAL) <= ts:
+            t += timedelta(seconds=FLUSH_INTERVAL)
+            eng.flush(t)
+        t = max(t, ts)
+        if kind == "online":
+            eng.set_online(friend, str(state).lower() == "on", ts)
+        elif kind == "in_game":
+            eng.set_in_game(friend, _tri(state), ts)
+        elif kind == "now_playing":
+            eng.set_now_playing(friend, state, ts, plat)
+        elif kind == "last_online":
+            eng.set_last_online(friend, parse_dt(state), ts)
+    while t + timedelta(seconds=FLUSH_INTERVAL) <= end:
+        t += timedelta(seconds=FLUSH_INTERVAL)
+        eng.flush(t)
+    still = [(f, g, st) for f, g, st, _, _ in eng.live_games(end)]
+    return done, still
+
+
+def replay_ha(store, tz, steam_friends, share_hosts, kairos_url, ingest_token, spec, dry_run,
+              not_games=None):
+    """--replay-ha DAY: rebuild a day's Xbox sessions from Home Assistant's own
+    history (5.10.0), replace them in SQLite, then --backfill the day.
+
+    For a day recorded under older rules, or by a collector that was down:
+    HA keeps every state change (its recorder, 10 days by default), so the day
+    can be run again through today's engine. Steam and ally rows are untouched.
+    On today, sessions still going are left to the live collector.
+    """
+    try:
+        day = date.fromisoformat(spec.strip())
+    except ValueError:
+        sys.exit("--replay-ha wants a day, YYYY-MM-DD.")
+    ha_url, ha_token = os.getenv("HA_URL"), os.getenv("HA_TOKEN")
+    if not (ha_url and ha_token):
+        sys.exit("Set HA_URL and HA_TOKEN.")
+    c = Client(ha_url, ha_token, store, tz, None, None, {}, None, None)
+
+    async def discover():
+        async with websockets.connect(c.ws_url, max_size=8_000_000) as ws:
+            await c._auth(ws); await c._discover(ws)
+    asyncio.run(discover())
+    kinds = {}
+    for d, k in ((c.on, "online"), (c.ig, "in_game"), (c.np, "now_playing"), (c.lo, "last_online")):
+        for eid, friend in d.items():
+            kinds[eid] = (k, friend)
+    d0 = datetime.combine(day, datetime.min.time()).replace(tzinfo=tz)
+    day_start, day_end = d0.astimezone(timezone.utc), (d0 + timedelta(days=1)).astimezone(timezone.utc)
+    now = datetime.now(timezone.utc)
+    start, end = day_start - timedelta(hours=3), min(day_end + timedelta(hours=3), now)
+    q = urllib.parse.urlencode({"filter_entity_id": ",".join(kinds), "end_time": end.isoformat(),
+                               "significant_changes_only": "0"})
+    req = urllib.request.Request(f"{c.ha_url}/api/history/period/{start.isoformat()}?{q}",
+                                 headers={"Authorization": f"Bearer {ha_token}"})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        hist = json.loads(r.read().decode())
+    events = []
+    for series in hist:
+        for st in series:
+            k = kinds.get(st.get("entity_id"))
+            if k:
+                events.append((parse_ts(st.get("last_changed")), k[0], k[1], st.get("state"),
+                               (st.get("attributes") or {}).get("platform")))
+    if not events:
+        sys.exit(f"HA has no Xbox history for {day} (its recorder keeps about 10 days).")
+    done, still = replay(events, end)
+    rows = [(f, g, a, b, m, p) for f, g, a, b, m, p in done if day_start <= a < day_end]
+    print(f"replay {day} from Home Assistant: {len(events)} changes" + ("   [dry run]" if dry_run else ""))
+    for f, g, a, b, m, p in sorted(rows, key=lambda r: r[2]):
+        print(f"  {f:<14} {g:<30} {a.astimezone(tz):%H:%M}\u2192{b.astimezone(tz):%H:%M}  {m:>5.1f} min")
+    for f, g, a in still:
+        print(f"  {f:<14} {g:<30} {a.astimezone(tz):%H:%M}\u2192 still going (left to the live collector)")
+    if dry_run:
+        print("dry run — SQLite unchanged, nothing pushed.")
+        return
+    store.replace_xbox_games(day_start, day_end, rows)
+    print(f"replaced {day}'s Xbox sessions in SQLite.")
+    backfill(store, tz, steam_friends, share_hosts, kairos_url, ingest_token, day.isoformat(), False, not_games)
 
 
 def backfill(store, tz, steam_friends, share_hosts, kairos_url, ingest_token, spec, dry_run,
@@ -2018,6 +2387,18 @@ def main():
         store.put_device_day(friend, day, mins)
         print(f"{friend} {day}: device screen time {mins:.0f}m. Run --backfill {day} to recompute.")
         return
+    if "--replay-ha" in sys.argv:
+        i = sys.argv.index("--replay-ha")
+        if i + 1 >= len(sys.argv):
+            sys.exit("--replay-ha needs a day, YYYY-MM-DD.")
+        kairos_url, ingest_token = os.getenv("KAIROS_URL"), os.getenv("GAMETIME_INGEST_TOKEN")
+        dry = "--dry-run" in sys.argv
+        if not dry and not (kairos_url and ingest_token):
+            sys.exit("Set KAIROS_URL and GAMETIME_INGEST_TOKEN to push, or pass --dry-run.")
+        return replay_ha(store, tz, set(steam_ids),
+                         set(x.strip() for x in os.getenv("GAMEPASS_HOSTS", "").split(",") if x.strip()),
+                         kairos_url, ingest_token, sys.argv[i + 1], dry,
+                         _parse_not_games(os.getenv("NOT_GAME_APPS", "")))
     if "--backfill" in sys.argv:
         i = sys.argv.index("--backfill")
         if i + 1 >= len(sys.argv):

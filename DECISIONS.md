@@ -206,10 +206,56 @@ Minecraft Java is only app-open time via `ally`, below).
   groups keyed by title alone, so a later session of the same game replaced an
   earlier pair and it went unchecked; 5.8.1 checks every group (25 Dec: two
   shared sessions, 77 min, were still credited to the host).
+- **Inside, not identical (5.10.0).** On 1 Jan the host was signed in 30
+  seconds after the player started and left with them, so the copy sat inside
+  the player's session but its start didn't match: 80 minutes went to a child
+  who didn't play. A host's session is now a copy when it lies inside another
+  child's session of the same title (within `SHARED_TOL` at each end). The
+  host's account is only signed in while the other child plays, so its
+  presence can't start before theirs or outlast it.
 - **Accepted limit.** If the host genuinely plays the same title on the other
-  console with boundaries inside the tolerance, their session is dropped. It
-  requires two consoles, the same game and coincident start AND stop; the
-  duplicate case is far commoner.
+  console, starting after and stopping before the other child, their session
+  is dropped. It needs two consoles and the same game at the same time; the
+  copy case is far commoner.
+
+## A sign-out ends the game; presence keeps repeating it (5.10.0)
+
+- **Observed (1 Jan 2027, from HA's own history).** A child played Fortnite
+  1:10–3:12 PM and signed out. For the next five hours Xbox presence flipped
+  every 30–90 seconds between "Fortnite" (online, in game) and "Last seen 3h
+  ago: Home". Each flip back looked like a return, and the 8-minute bridge
+  joined them into one session: 7.6 h credited. The same repeat kept a parent's
+  PEAK open after he stopped at 7:50 PM, so the Game Pass host's copy (which
+  did end at 7:50) no longer matched and was credited too.
+- **The flip isn't the signal.** Accounts flip like this during real play too
+  (the parent's real PEAK flipped between "PEAK" and "Last seen 12d ago" all
+  evening), so flipping can't mean "stopped", and the share of time shown in
+  game was no different between real play and the repeat.
+- **The last-seen time is.** `sensor.*_last_online` moves only when the
+  account really signs out (3:12 PM, then 8:35 PM after a later session; 7:50
+  PM for the parent). It also flips between the new time and an older cached
+  one, so only a time later than any seen counts, and a reading of "unknown"
+  is never one (`parse_dt`, not `parse_ts`, which would read it as now).
+- **Decision.** A new last-seen time ends that account's game right there,
+  with no bridge; a piece opened after it (the repeat) is dropped. The title is
+  then blocked: presence showing it again isn't play. The block lifts when a
+  different game starts, when the title has been shown steadily for
+  `SIGNOUT_STEADY` (10 min; counted from when it became steady, for an account
+  whose last-seen time ticks during real play), or when it hasn't been shown
+  for `SIGNOUT_QUIET` (20 min: the repeat has stopped). The longest stretch of
+  the repeat on 1 Jan was under 5 minutes. Blocks and the latest last-seen
+  time are kept in SQLite (`xbox_signout`), so a restart keeps them; a
+  last-seen time first read at startup blocks the title showing only if it's
+  under 12 h old.
+- **Accepted limit.** Coming back to the SAME game while presence is still
+  repeating it looks exactly like the repeat. On 1 Jan the child rejoined
+  Fortnite with a brother from about 7:56 to 8:35 PM; those 40 minutes aren't
+  seen (his later last-seen time proves he was on at 8:35, not since when).
+  A parent can add the time in Kairos.
+- **Tested on the real day.** `tests/xbox-2027-01-01.tsv` is that day's HA
+  history with the names replaced; `--selftest` replays it when the file is
+  there (the repo, not the image) and expects 122 minutes for the child and
+  the host's PEAK dropped.
 
 ## A session counts only inside its day (5.8.0)
 
@@ -245,6 +291,13 @@ Minecraft Java is only app-open time via `ally`, below).
 - **Limited to the retention window.** Days older than `RETAIN_DAYS` have no
   stored sessions left; backfill reports them as skipped rather than pushing a
   zero, which would erase real history with a number it cannot justify.
+- **`--replay-ha DAY` rebuilds a day's Xbox sessions (5.10.0).** The one
+  exception to "never rewrite": the stored rows came from the engine, and HA's
+  recorder keeps the raw evidence they came from (every state change, about
+  10 days). Running that history through today's engine replaces the day's
+  Xbox rows in SQLite, then backfills the day. Steam and ally rows are left as
+  they are. On today, sessions still going are left to the live collector, so
+  nothing is written twice.
 
 ## PC/Windows presence is unreliable (irreducible)
 

@@ -82,6 +82,13 @@ The Xbox *game* window is wider because a console/PC's presence can blink offlin
 for several minutes mid-game; Steam reports the title directly and keeps the
 tighter 5-min default so a real Steam break isn't swallowed.
 
+**A sign-out ends the game (5.10.0).** After an account signs out, Xbox
+presence keeps repeating its last game for hours, flipping between the game and
+"Last seen …" every poll. The last-seen sensor moves only on a real sign-out, so
+a new last-seen time ends the game there and blocks that title until a different
+game starts, the title shows steadily for 10 minutes, or it stops showing for
+20. Returning to the same game while it repeats isn't seen.
+
 **Steam-primary precedence.** A kid with a Steam id configured is Steam-primary.
 Their daily total is a **union with precedence**: Steam (weight 2) wins any
 minute where Steam and Xbox overlap; genuinely separate Xbox / Game Pass play
@@ -176,7 +183,7 @@ forever. The local DB is only a buffer — Kairos keeps the durable history.
 | `XBOX_GAME_GAP_MIN` | no | `8` | Xbox same-game reconnect window, minutes |
 | `NOT_GAME_APPS` | no | built-in set | extends the built-in non-game denylist for the "ally" PC source (browsers, launchers, OS/vendor utilities). Everything not denied is credited as a game. |
 | `GAME_APPS` | no | — | display-name map for the ally source, `App=Display`. Shows a runtime process under the game's name and merges several processes into one session. Does not gate crediting. |
-| `GAMEPASS_HOSTS` | no | — | accounts that sign in on another child's console to share Game Pass. An identical Xbox session (same title, same start and end) is credited to the other child only. Unset = nothing dropped, duplicates only logged. |
+| `GAMEPASS_HOSTS` | no | — | accounts that sign in on another child's console to share Game Pass. A host's Xbox session inside another child's session of the same title is credited to the other child only. Unset = nothing dropped, duplicates only logged. |
 | `SHARED_TOL_SEC` | no | `60` | how close two sessions must be to count as one console session |
 | `ALLY_MIN_NEW_APP_MIN` | no | `5` | minutes a newly seen app must reach before it is reported for review |
 
@@ -201,6 +208,16 @@ before that was stored, set it from the Microsoft Family app, then backfill:
 ```
 docker exec game-collector python3 game_collector.py --screen-time 2026-12-25 <name> 300
 docker exec game-collector python3 game_collector.py --backfill 2026-12-25
+```
+
+`--replay-ha DAY [--dry-run]` (5.10.0) rebuilds a day's **Xbox** sessions from
+Home Assistant's own history (its recorder keeps about 10 days), replaces them in
+SQLite and backfills the day. Use it when a day was recorded under older rules or
+while the collector was down:
+
+```
+docker exec game-collector python3 game_collector.py --replay-ha 2027-01-01 --dry-run
+docker exec game-collector python3 game_collector.py --replay-ha 2027-01-01
 ```
 
 The collector also compares each child's credited **ally** time against their own
@@ -283,6 +300,7 @@ anyone is told. If pushes stop, Kairos notices the silence.
 python game_collector.py            # run live
 python game_collector.py --summary  # today's per-kid totals from the local DB
 python game_collector.py --selftest # engine + resolver + regression tests (must pass)
+python game_collector.py --replay-ha DAY [--dry-run]  # rebuild a day's Xbox sessions from HA's history
 ```
 
 `--selftest` covers a real ~47-minute session regression, reconnect-bridge edge
